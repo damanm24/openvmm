@@ -4738,6 +4738,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "memory_range"
 version = "0.0.0"
 dependencies = [
@@ -4963,6 +4972,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1ee66a4b64c74f4ef288bcbb9192ad9c3feaad75193129ac8509af543894fd8"
 dependencies = [
  "libmimalloc-sys",
+]
+
+[[package]]
+name = "minestrone"
+version = "0.0.0"
+dependencies = [
+ "heapless",
+ "libc",
+ "nix 0.30.1",
+ "pal_async",
+ "resolv-conf",
+ "smoltcp",
+ "socket2",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "tracing",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -5247,6 +5274,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "net_minestrone"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "inspect",
+ "inspect_counters",
+ "minestrone",
+ "net_backend",
+ "net_backend_resources",
+ "pal_async",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "tracing",
+ "vm_resource",
+]
+
+[[package]]
 name = "net_packet_capture"
 version = "0.0.0"
 dependencies = [
@@ -5367,6 +5412,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -6436,6 +6482,7 @@ dependencies = [
  "net_backend",
  "net_consomme",
  "net_dio",
+ "net_minestrone",
  "net_tap",
  "netvsp",
  "nvme",
