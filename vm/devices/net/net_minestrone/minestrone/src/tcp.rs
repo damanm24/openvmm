@@ -8,7 +8,9 @@
 //! * Guest-to-host data is written directly to the host socket. Only bytes the
 //!   socket accepts are acknowledged, and the advertised window is the free
 //!   space in the socket's send buffer, less a margin for per-buffer
-//!   overhead. A window too small to be useful is closed and reopened with an
+//!   overhead. On Windows, which does not report that space, it is accounted
+//!   from the data written and acknowledged, and writes are capped to it. A
+//!   window too small to be useful is closed and reopened with an
 //!   update once the socket drains. Out-of-order segments are dropped with
 //!   a duplicate ACK; there is no reassembly. In-order data from a batch of
 //!   guest frames is gathered per flow, without copying, and written with one
@@ -123,6 +125,7 @@ enum Verdict {
 
 struct TcpFlow {
     socket: PolledSocket<Socket>,
+    send_accounting: sys::SendAccounting,
     phase: Phase,
     host_rx: HostRx,
 
@@ -329,6 +332,7 @@ impl Tcp {
         };
         let flow = TcpFlow {
             socket,
+            send_accounting: sys::SendAccounting::default(),
             phase: Phase::Connecting,
             host_rx,
             rcv_nxt: Seq(syn.seq_number.0 as u32).add(1),
@@ -399,6 +403,7 @@ impl Tcp {
 fn open_socket(dst: SocketAddr) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(dst), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_tcp_nodelay(true)?;
+    sys::configure(&socket)?;
     Ok(socket)
 }
 
@@ -500,6 +505,21 @@ fn reset_unknown<C: Client + ?Sized>(
     emit(cfg, client, key, &repr, &[], None);
 }
 
+/// Returns the first `len` bytes of `bufs`.
+fn truncate_slices<'a>(bufs: &'a [io::IoSlice<'_>], len: usize) -> Vec<io::IoSlice<'a>> {
+    let mut left = len;
+    let mut out = Vec::new();
+    for buf in bufs {
+        if left == 0 {
+            break;
+        }
+        let take = buf.len().min(left);
+        out.push(io::IoSlice::new(&buf[..take]));
+        left -= take;
+    }
+    out
+}
+
 /// Returns `len` bytes starting at `offset` within the concatenation of
 /// `parts` (at most two), as at most two slices.
 fn sub_slices<'a>(parts: &[&'a [u8]], offset: usize, len: usize) -> ([&'a [u8]; 2], usize) {
@@ -542,7 +562,13 @@ impl TcpFlow {
         if self.write_blocked || self.guest_fin {
             return 0;
         }
-        window_for_space(sys::send_space(self.socket.get()).unwrap_or(DEFAULT_SEND_SPACE))
+        window_for_space(self.send_space())
+    }
+
+    /// Returns the free send-buffer space, or a default where it cannot be
+    /// queried.
+    fn send_space(&self) -> usize {
+        sys::send_space(self.socket.get(), &self.send_accounting).unwrap_or(DEFAULT_SEND_SPACE)
     }
 
     fn window_field(&self, window: usize) -> u16 {
@@ -715,13 +741,33 @@ impl TcpFlow {
         if total == 0 {
             return Ok(());
         }
+        // Where the socket would accept it, data beyond the free space (and
+        // so beyond the advertised window) is dropped here instead.
+        let mut room = if sys::ACCEPTS_OVERSIZED_WRITES {
+            self.send_space()
+        } else {
+            usize::MAX
+        };
         let mut written = 0;
         let mut result = Ok(());
         for chunk in bufs.chunks(MAX_IOVECS) {
-            let len: usize = chunk.iter().map(|b| b.len()).sum();
+            if room == 0 {
+                break;
+            }
+            let mut len: usize = chunk.iter().map(|b| b.len()).sum();
+            let capped;
+            let chunk = if len > room {
+                capped = truncate_slices(chunk, room);
+                len = room;
+                &capped[..]
+            } else {
+                chunk
+            };
             match self.socket.get().send_vectored(chunk) {
                 Ok(n) => {
                     written += n;
+                    room -= n;
+                    self.send_accounting.wrote(n);
                     if n < len {
                         break;
                     }
@@ -864,43 +910,17 @@ impl TcpFlow {
             window = 0;
         }
         if self.write_blocked {
-            let write_armed = &mut self.write_armed;
-            let r = self
-                .socket
-                .poll_io(
-                    cx,
-                    InterestSlot::Write,
-                    PollEvents::OUT,
-                    |s| match sys::send_space(s.get()) {
-                        Ok(space) if window_for_space(space) < REOPEN_SPACE => {
-                            Err(io::ErrorKind::WouldBlock.into())
-                        }
-                        Ok(_) => Ok(()),
-                        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                            if std::mem::replace(write_armed, true) {
-                                Ok(())
-                            } else {
-                                Err(io::ErrorKind::WouldBlock.into())
-                            }
-                        }
-                        Err(err) => Err(err),
-                    },
-                );
-            let reopened = match r {
-                Poll::Ready(Ok(())) => true,
-                Poll::Ready(Err(_)) => return Verdict::Reset,
-                // A window closed here, while the socket still had some
-                // space, may never be followed by a writability notification.
-                // Check directly, which also arms the notification, and
-                // periodically until the window reopens. Requiring the kernel
-                // to consider the socket writable reopens the window only
-                // once a useful amount of space is free.
-                Poll::Pending => {
-                    let socket = self.socket.get();
-                    sys::poll_writable(socket).is_ok_and(|writable| writable)
-                        && sys::send_space(socket)
-                            .is_ok_and(|space| window_for_space(space) >= REOPEN_SPACE)
+            let reopened = if sys::WRITABLE_NOTIFICATION {
+                match self.poll_reopen(cx) {
+                    Ok(reopened) => reopened,
+                    Err(()) => return Verdict::Reset,
                 }
+            } else {
+                // Without a notification, poll for the condition under which
+                // Linux would notify.
+                let socket = self.socket.get();
+                sys::poll_writable(socket, &self.send_accounting).is_ok_and(|writable| writable)
+                    && window_for_space(self.send_space()) >= REOPEN_SPACE
             };
             if reopened {
                 self.write_blocked = false;
@@ -946,6 +966,51 @@ impl TcpFlow {
             return Verdict::Remove;
         }
         Verdict::Keep
+    }
+
+    /// Returns whether a closed window can reopen, waiting for a writability
+    /// notification otherwise.
+    fn poll_reopen(&mut self, cx: &mut Context<'_>) -> Result<bool, ()> {
+        let write_armed = &mut self.write_armed;
+        let accounting = &self.send_accounting;
+        let r =
+            self.socket.poll_io(
+                cx,
+                InterestSlot::Write,
+                PollEvents::OUT,
+                |s| match sys::send_space(s.get(), accounting) {
+                    Ok(space) if window_for_space(space) < REOPEN_SPACE => {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                        if std::mem::replace(write_armed, true) {
+                            Ok(())
+                        } else {
+                            Err(io::ErrorKind::WouldBlock.into())
+                        }
+                    }
+                    Err(err) => Err(err),
+                },
+            );
+        match r {
+            Poll::Ready(Ok(())) => Ok(true),
+            Poll::Ready(Err(_)) => Err(()),
+            // A window closed here, while the socket still had some space,
+            // may never be followed by a writability notification. Check
+            // directly, which also arms the notification, and periodically
+            // until the window reopens. Requiring the kernel to consider the
+            // socket writable reopens the window only once a useful amount of
+            // space is free.
+            Poll::Pending => {
+                let socket = self.socket.get();
+                Ok(
+                    sys::poll_writable(socket, accounting).is_ok_and(|writable| writable)
+                        && sys::send_space(socket, accounting)
+                            .is_ok_and(|space| window_for_space(space) >= REOPEN_SPACE),
+                )
+            }
+        }
     }
 
     /// Sends host data to the guest, up to the guest's window and the

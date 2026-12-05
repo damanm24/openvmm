@@ -149,8 +149,8 @@ impl MinestroneParams {
     /// assigned with DHCPv6. The guest uses the host's nameservers.
     ///
     /// With no default route, the first interface with a non-link-local route
-    /// is used instead. Without a usable interface address, or on hosts other
-    /// than Linux, that IP version falls back to
+    /// is used instead (on Linux). Without a usable interface address, or on
+    /// hosts other than Linux and Windows, that IP version falls back to
     /// [`local`](Self::local) addressing.
     pub fn new() -> Self {
         let mut params = Self::local();

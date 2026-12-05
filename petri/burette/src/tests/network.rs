@@ -379,7 +379,7 @@ impl crate::harness::WarmPerfTest for NetworkTest {
         recorder.stop()?;
         let after = read_net_counters(&state.agent).await?;
         metrics.push(parse_tcp_throughput(&run.server_json, &name, false)?);
-        metrics.push(parse_retransmits(
+        metrics.extend(parse_retransmits(
             &run.client_json,
             &format!("{prefix}_tcp_tx_retransmits"),
         )?);
@@ -400,7 +400,7 @@ impl crate::harness::WarmPerfTest for NetworkTest {
         recorder.stop()?;
         let after = read_net_counters(&state.agent).await?;
         metrics.push(parse_tcp_throughput(&run.server_json, &name, true)?);
-        metrics.push(parse_retransmits(
+        metrics.extend(parse_retransmits(
             &run.server_json,
             &format!("{prefix}_tcp_rx_retransmits"),
         )?);
@@ -536,10 +536,16 @@ async fn run_guest_iperf3_client(
                 .await
         }
         IperfMode::UdpTx => {
-            cmd!(sh, "iperf3 -c {host_ip} -p {port_str} -t 10 -u -b 0 -J")
-                .ignore_status()
-                .read()
-                .await
+            // Fix the datagram size: by default iperf3 sizes datagrams from
+            // the path MTU, which differs between backends, so the packet
+            // rates would not be comparable.
+            cmd!(
+                sh,
+                "iperf3 -c {host_ip} -p {port_str} -t 10 -u -b 0 -l 1460 -J"
+            )
+            .ignore_status()
+            .read()
+            .await
         }
     }
     .with_context(|| format!("guest iperf3 client failed for {metric_name}"))
@@ -603,17 +609,19 @@ fn avg_frame_bytes(bytes: u64, packets: u64, metric_name: &str) -> anyhow::Resul
 }
 
 /// Parse the sender's TCP retransmit count from iperf3 JSON output. Only the
-/// sending side reports retransmits.
-fn parse_retransmits(json: &str, metric_name: &str) -> anyhow::Result<MetricResult> {
+/// sending side reports retransmits. Returns `None` if the sender's iperf3
+/// cannot report them (as on Windows hosts).
+fn parse_retransmits(json: &str, metric_name: &str) -> anyhow::Result<Option<MetricResult>> {
     let v: serde_json::Value = serde_json::from_str(json).context("failed to parse iperf3 JSON")?;
-    let retransmits = v["end"]["sum_sent"]["retransmits"]
-        .as_f64()
-        .with_context(|| format!("missing retransmits in iperf3 output for {metric_name}"))?;
-    Ok(MetricResult {
+    let Some(retransmits) = v["end"]["sum_sent"]["retransmits"].as_f64() else {
+        tracing::warn!(metric_name, "iperf3 output has no retransmit count");
+        return Ok(None);
+    };
+    Ok(Some(MetricResult {
         name: metric_name.to_string(),
         unit: "count".to_string(),
         value: retransmits,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------

@@ -3,13 +3,13 @@
 ```admonish note title="CLI compatibility and reference"
 
 `--net minestrone` selects the experimental passt-style socket translator.
-On Linux, it gives the guest the IPv4/IPv6 addresses and default gateways of
-the host's default-route interfaces; without a default route it uses the first
-interface with another usable route. Without a usable address, it falls back
-to IPv4 `169.254.2.1/16` via `169.254.2.2`, and IPv6 link-local only.
-`--net minestrone:<CIDR>` overrides IPv4 with a private network (the first two
-usable addresses are the gateway and guest). Other hosts currently use the
-link-local fallback.
+On Linux and Windows, it gives the guest the IPv4/IPv6 addresses and default
+gateways of the host's default-route interfaces. On Linux, without a default
+route it uses the first interface with another usable route. Without a usable
+address, it falls back to IPv4 `169.254.2.1/16` via `169.254.2.2`, and IPv6
+link-local only. `--net minestrone:<CIDR>` overrides IPv4 with a private network
+(the first two usable addresses are the gateway and guest). Other hosts
+currently use the link-local fallback.
 
 The backend supports an IP MTU up to 65520. The frontend and backend negotiate
 the actual MTU, which DHCP and IPv6 router advertisements announce to the guest.

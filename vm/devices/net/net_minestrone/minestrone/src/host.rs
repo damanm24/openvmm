@@ -5,10 +5,15 @@
 //!
 //! As in passt, for each IP version the template is the host interface with
 //! the first default route: the guest is given that interface's most specific
-//! address and the route's gateway. Discovery is only implemented on Linux.
+//! address and the route's gateway. On Windows, the template is the interface
+//! Windows routes a non-local destination through, and the guest is given the
+//! source address Windows would use. Discovery is not implemented elsewhere.
 
 // The parsers are only used on Linux.
 #![cfg_attr(not(target_os = "linux"), expect(dead_code))]
+
+#[cfg(windows)]
+mod windows;
 
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
@@ -95,7 +100,11 @@ pub(crate) fn ipv4() -> Option<HostIpv4> {
             gateway,
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::ipv4()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -116,7 +125,11 @@ pub(crate) fn ipv6() -> Option<HostIpv6> {
         };
         Some(config)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::ipv6()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -238,6 +251,21 @@ fn host_ipv6(addrs: &str, ifname: &str, gateway: Ipv6Addr) -> Option<HostIpv6> {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    /// Discovered addresses are the host's own, so sockets can bind to them.
+    #[test]
+    fn discovered_addresses_are_local() {
+        if let Some(v4) = ipv4() {
+            tracing::info!(?v4, "host ipv4");
+            assert!(v4.prefix_len <= 32);
+            std::net::UdpSocket::bind((v4.addr, 0)).unwrap();
+        }
+        if let Some(v6) = ipv6() {
+            tracing::info!(?v6, "host ipv6");
+            assert!(v6.gateway_link_local.is_unicast_link_local());
+            std::net::UdpSocket::bind((v6.addr, 0)).unwrap();
+        }
+    }
 
     fn route_v4_line(
         ifname: &str,
