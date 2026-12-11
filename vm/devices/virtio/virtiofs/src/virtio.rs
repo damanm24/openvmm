@@ -12,6 +12,8 @@ use pal_async::wait::PolledWait;
 use std::io;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 use task_control::AsyncRun;
 use task_control::Cancelled;
 use task_control::StopTask;
@@ -46,6 +48,38 @@ const DEFAULT_NUM_REQUEST_QUEUES: u32 = 2;
 /// hash-based queue selection has diminishing returns, and each extra queue
 /// costs a guest MSI-X vector plus a kernel worker thread.
 const MAX_REQUEST_QUEUES: u32 = 8;
+
+/// Minimum and maximum adaptive busy-poll duration before arming guest->host
+/// kick notifications and sleeping.
+const ADAPTIVE_POLL_MIN: Duration = Duration::from_micros(4);
+const ADAPTIVE_POLL_MAX: Duration = Duration::from_micros(50);
+
+struct AdaptivePoll {
+    budget: Duration,
+}
+
+impl AdaptivePoll {
+    fn new() -> Self {
+        Self {
+            budget: Duration::ZERO,
+        }
+    }
+
+    fn on_hit(&mut self) {
+        self.budget = if self.budget.is_zero() {
+            ADAPTIVE_POLL_MIN
+        } else {
+            (self.budget * 2).min(ADAPTIVE_POLL_MAX)
+        };
+    }
+
+    fn on_miss(&mut self) {
+        self.budget /= 2;
+        if self.budget < ADAPTIVE_POLL_MIN {
+            self.budget = Duration::ZERO;
+        }
+    }
+}
 
 /// PCI configuration space values for virtio-fs devices.
 #[repr(C)]
@@ -277,8 +311,11 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
         stop: &mut StopTask<'_>,
         state: &mut VirtioFsQueue,
     ) -> Result<(), Cancelled> {
+        let check = stop.check_handle()?;
+        let mut poll = AdaptivePoll::new();
         loop {
-            let work = stop.until_stopped(state.queue.next()).await?;
+            check.check()?;
+            let work = next_work(stop, &check, &mut state.queue, &mut poll).await?;
             let Some(work) = work else { break };
             match work {
                 Ok(work) => {
@@ -296,6 +333,42 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
         }
         Ok(())
     }
+}
+
+async fn next_work(
+    stop: &mut StopTask<'_>,
+    check: &task_control::StopCheck<'_>,
+    queue: &mut VirtioQueue,
+    poll: &mut AdaptivePoll,
+) -> Result<Option<io::Result<VirtioQueueCallbackWork>>, Cancelled> {
+    if let Some(work) = queue.try_next().transpose() {
+        poll.on_hit();
+        return Ok(Some(work));
+    }
+
+    // Briefly adaptive-poll the ring without arming guest->host kicks so bursts
+    // on dedicated queue workers don't bounce into epoll_wait/IOCP on every op.
+    if !poll.budget.is_zero() {
+        let deadline = Instant::now() + poll.budget;
+        loop {
+            check.check()?;
+            if let Some(work) = queue.try_next().transpose() {
+                poll.on_hit();
+                return Ok(Some(work));
+            }
+            if Instant::now() >= deadline {
+                poll.on_miss();
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    let work = stop.until_stopped(queue.next()).await?;
+    if work.is_some() {
+        poll.on_hit();
+    }
+    Ok(work)
 }
 
 fn process_virtiofs_request(
