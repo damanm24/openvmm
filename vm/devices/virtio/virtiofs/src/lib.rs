@@ -216,14 +216,22 @@ impl Fuse for VirtioFs {
             return;
         }
         // This must be done under lock so an inode can't be resurrected between the lookup count
-        // reaching zero and removing it from the list.
-        let mut inodes = self.inner.inodes.write();
-        if let Some(inode) = inodes.get(node_id) {
-            if inode.forget(node_id, lookup_count) == 0 {
-                tracing::trace!(node_id, "Removing inode");
-                inodes.remove(node_id);
+        // reaching zero and removing it from the list. Drop the removed inode (and any OS handle/fd
+        // it owns) after releasing the lock so close() syscalls do not serialize other queues.
+        let removed = {
+            let mut inodes = self.inner.inodes.write();
+            if let Some(inode) = inodes.get(node_id) {
+                if inode.forget(node_id, lookup_count) == 0 {
+                    tracing::trace!(node_id, "Removing inode");
+                    inodes.remove(node_id)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-        }
+        };
+        drop(removed);
     }
 
     fn open(&self, request: &Request, flags: u32) -> lx::Result<fuse_open_out> {
@@ -632,6 +640,22 @@ impl VirtioFs {
     }
 
     fn lookup_helper(&self, inode: &VirtioFsInode, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
+        if inode.supports_fast_stat_lookup() {
+            let stat = inode.stat_child(name)?;
+            let key = DedupKey::Ino(inode.volume_id(), stat.inode_nr);
+            let file_type = stat.mode & lx::S_IFMT;
+            if let Some((existing, node_id)) =
+                self.inner.inodes.read().lookup_existing(&key, file_type)
+            {
+                let attr = existing.attr_from_stat(&stat);
+                return Ok(fuse_entry_out::new(
+                    node_id,
+                    ENTRY_TIMEOUT,
+                    ATTRIBUTE_TIMEOUT,
+                    attr,
+                ));
+            }
+        }
         let (new_inode, attr) = inode.lookup_child(name)?;
         let (_, new_inode_nr) = self.insert_inode(new_inode)?;
         Ok(fuse_entry_out::new(
@@ -928,6 +952,21 @@ impl InodeMap {
         self.inodes_by_node_id.release_reservation(reservation);
     }
 
+    /// Look up an already-cached inode by its dedup key and file type,
+    /// incrementing its lookup count if present.
+    pub fn lookup_existing(
+        &self,
+        key: &DedupKey,
+        file_type: lx::mode_t,
+    ) -> Option<(Arc<VirtioFsInode>, u64)> {
+        let (existing, node_id) = self.inodes_by_key.get(key)?;
+        if existing.file_type() != file_type {
+            return None;
+        }
+        existing.inc_lookup();
+        Some((Arc::clone(existing), *node_id))
+    }
+
     /// Insert an inode into the map, returning its node ID.
     pub fn insert(&mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         // Reuse an existing node id for the same host file; see `DedupKey`
@@ -1002,11 +1041,10 @@ impl InodeMap {
         inodes_by_key.entry(key)
     }
 
-    /// Remove an inode with the specified FUSE node ID from the map.
-    pub fn remove(&mut self, node_id: u64) {
-        let Some(inode) = self.inodes_by_node_id.remove(node_id) else {
-            return;
-        };
+    /// Remove an inode with the specified FUSE node ID from the map, returning
+    /// it so the caller can drop any OS handles outside the map lock.
+    pub fn remove(&mut self, node_id: u64) -> Option<Arc<VirtioFsInode>> {
+        let inode = self.inodes_by_node_id.remove(node_id)?;
         // Only drop the by-key entry if it still points at THIS node: on
         // path-keyed volumes the path may have been repointed to a newer inode
         // (via delete+recreate or `evict_dedup_key`), which must not be lost.
@@ -1015,6 +1053,7 @@ impl InodeMap {
                 entry.remove();
             }
         }
+        Some(inode)
     }
 
     /// Detach a dedup entry so a later lookup gets a fresh node id instead of
@@ -1768,6 +1807,87 @@ mod tests {
         handles.release_reservation(&stale);
         assert!(handles.insert_reserved(&current, "current").is_ok());
         assert_eq!(handles.insert("next"), Some(8));
+    }
+
+    #[test]
+    fn node_ops_survive_hardlink_unlink_without_relookup() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("original"), b"hello").unwrap();
+        let fs = VirtioFs::new(root.path(), None).unwrap();
+
+        let entry = fs
+            .lookup(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"original"))
+            .unwrap();
+        let node_id = entry.nodeid;
+
+        // Create hard link `alias`, then unlink `original`.
+        fs.link(
+            &request(FUSE_ROOT_ID),
+            lx::LxStr::from_bytes(b"alias"),
+            node_id,
+        )
+        .unwrap();
+        fs.unlink(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"original"))
+            .unwrap();
+
+        // Node-based getattr and open must still reach the surviving alias
+        // without any intervening LOOKUP.
+        let attr = fs.get_attr(&request(node_id), 0, 0).unwrap();
+        assert_eq!(attr.attr.size, 5);
+
+        let open = fs.open(&request(node_id), lx::O_RDONLY as u32).unwrap();
+        let read_arg = fuse_read_in {
+            fh: open.fh,
+            offset: 0,
+            size: 16,
+            ..fuse_read_in::new_zeroed()
+        };
+        let data = fs.read(&request(node_id), &read_arg).unwrap();
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn node_ops_survive_ancestor_directory_rename_without_relookup() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir_a")).unwrap();
+        std::fs::write(root.path().join("dir_a").join("child"), b"moved").unwrap();
+        let fs = VirtioFs::new(root.path(), None).unwrap();
+
+        let dir_entry = fs
+            .lookup(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"dir_a"))
+            .unwrap();
+        let child_entry = fs
+            .lookup(&request(dir_entry.nodeid), lx::LxStr::from_bytes(b"child"))
+            .unwrap();
+
+        // Rename ancestor directory `dir_a` -> `dir_b`.
+        fs.rename(
+            &request(FUSE_ROOT_ID),
+            lx::LxStr::from_bytes(b"dir_a"),
+            FUSE_ROOT_ID,
+            lx::LxStr::from_bytes(b"dir_b"),
+            0,
+        )
+        .unwrap();
+
+        // Cached child node_id must still work for node-based getattr and open.
+        let attr = fs.get_attr(&request(child_entry.nodeid), 0, 0).unwrap();
+        assert_eq!(attr.attr.size, 5);
+        let open = fs
+            .open(&request(child_entry.nodeid), lx::O_RDONLY as u32)
+            .unwrap();
+        let data = fs
+            .read(
+                &request(child_entry.nodeid),
+                &fuse_read_in {
+                    fh: open.fh,
+                    offset: 0,
+                    size: 16,
+                    ..fuse_read_in::new_zeroed()
+                },
+            )
+            .unwrap();
+        assert_eq!(data, b"moved");
     }
 
     #[test]

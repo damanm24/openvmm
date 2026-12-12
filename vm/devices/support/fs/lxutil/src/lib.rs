@@ -594,6 +594,175 @@ impl LxVolume {
             inner: sys::LxVolume::new(root_path.as_ref(), options)?,
         })
     }
+
+    /// Returns a handle-backed [`LxInode`] for the root of this volume along
+    /// with its attributes.
+    pub fn root_inode(&self) -> lx::Result<(LxInode, lx::Stat)> {
+        let (inner, stat) = self.inner.root_inode()?;
+        Ok((LxInode { inner }, stat))
+    }
+}
+
+/// A handle- or ID-backed reference to a host filesystem object.
+///
+/// Unlike path-only lookups, `LxInode` stays bound to the underlying host
+/// object across hard-link unlinks and ancestor directory renames:
+/// - On **Linux**, uses exportable kernel file handles (`name_to_handle_at` /
+///   `open_by_handle_at`, mirroring `virtiofsd --inode-file-handles=prefer`)
+///   when available so zero FDs are held per cached inode; otherwise holds a
+///   bounded `O_PATH` file descriptor (mitigating CVE-2020-10717).
+/// - On **Windows**, uses NTFS `FILE_OPEN_BY_FILE_ID` relative to the volume
+///   root on non-sandboxed stable-ID volumes so zero handles are held per
+///   cached inode (avoiding handle exhaustion and delete-pending issues);
+///   falls back to volume-relative paths on sandboxed or non-stable-ID volumes.
+pub struct LxInode {
+    inner: sys::LxInode,
+}
+
+impl LxInode {
+    /// Stats a direct child `name` of this directory inode without retaining a handle/fd.
+    pub fn stat_child(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<lx::Stat> {
+        self.inner.stat_child(&volume.inner, name)
+    }
+
+    /// Looks up a direct child `name` of this directory inode.
+    pub fn lookup(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.lookup(&volume.inner, name)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Opens this inode as an [`LxFile`].
+    pub fn open(&self, volume: &LxVolume, flags: i32) -> lx::Result<LxFile> {
+        Ok(LxFile {
+            inner: self.inner.open(&volume.inner, flags)?,
+        })
+    }
+
+    /// Creates and opens a regular file child `name` under this directory inode.
+    pub fn create(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        flags: i32,
+        options: LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat, LxFile)> {
+        let (inner, stat, file) = self.inner.create(&volume.inner, name, flags, options)?;
+        Ok((Self { inner }, stat, LxFile { inner: file }))
+    }
+
+    /// Creates a subdirectory `name` under this directory inode.
+    pub fn mkdir(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.mkdir(&volume.inner, name, options)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Creates a special file `name` under this directory inode.
+    pub fn mknod(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: LxCreateOptions,
+        device_id: lx::dev_t,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.mknod(&volume.inner, name, options, device_id)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Creates a symbolic link `name` pointing to `target` under this directory inode.
+    pub fn symlink(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        target: &lx::LxStr,
+        options: LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.symlink(&volume.inner, name, target, options)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Creates a hard link `name` under this directory inode pointing to `target`.
+    pub fn link(&self, volume: &LxVolume, name: &lx::LxStr, target: &Self) -> lx::Result<lx::Stat> {
+        self.inner.link(&volume.inner, name, &target.inner)
+    }
+
+    /// Unlinks a child `name` under this directory inode.
+    pub fn unlink(&self, volume: &LxVolume, name: &lx::LxStr, flags: i32) -> lx::Result<()> {
+        self.inner.unlink(&volume.inner, name, flags)
+    }
+
+    /// Renames child `name` under this directory inode to `new_name` under `new_parent`.
+    pub fn rename(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        new_parent: &Self,
+        new_name: &lx::LxStr,
+        flags: u32,
+    ) -> lx::Result<()> {
+        self.inner
+            .rename(&volume.inner, name, &new_parent.inner, new_name, flags)
+    }
+
+    /// Retrieves attributes of this inode.
+    pub fn stat(&self, volume: &LxVolume) -> lx::Result<lx::Stat> {
+        self.inner.stat(&volume.inner)
+    }
+
+    /// Retrieves extended attributes (`statx`) of this inode.
+    pub fn statx(&self, volume: &LxVolume) -> lx::Result<lx::StatEx> {
+        self.inner.statx(&volume.inner)
+    }
+
+    /// Updates attributes of this inode and returns the new attributes.
+    pub fn set_attr(&self, volume: &LxVolume, attr: SetAttributes) -> lx::Result<lx::Stat> {
+        self.inner.set_attr(&volume.inner, attr)
+    }
+
+    /// Reads the target of this symbolic link inode.
+    pub fn read_link(&self, volume: &LxVolume) -> lx::Result<lx::LxString> {
+        self.inner.read_link(&volume.inner)
+    }
+
+    /// Retrieves filesystem statistics for this inode.
+    pub fn stat_fs(&self, volume: &LxVolume) -> lx::Result<lx::StatFs> {
+        self.inner.stat_fs(&volume.inner)
+    }
+
+    /// Gets an extended attribute on this inode.
+    pub fn get_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: Option<&mut [u8]>,
+    ) -> lx::Result<usize> {
+        self.inner.get_xattr(&volume.inner, name, value)
+    }
+
+    /// Sets an extended attribute on this inode.
+    pub fn set_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: &[u8],
+        flags: i32,
+    ) -> lx::Result<()> {
+        self.inner.set_xattr(&volume.inner, name, value, flags)
+    }
+
+    /// Lists extended attributes on this inode.
+    pub fn list_xattr(&self, volume: &LxVolume, list: Option<&mut [u8]>) -> lx::Result<usize> {
+        self.inner.list_xattr(&volume.inner, list)
+    }
+
+    /// Removes an extended attribute on this inode.
+    pub fn remove_xattr(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<()> {
+        self.inner.remove_xattr(&volume.inner, name)
+    }
 }
 
 /// A platform-independent abstraction that allows you to treat a file as if it has Unix semantics.
