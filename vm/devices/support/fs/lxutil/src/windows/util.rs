@@ -165,6 +165,58 @@ pub fn reopen_file(
     Ok(handle)
 }
 
+/// Opens an existing file or directory on the same volume as `root` by its
+/// 64-bit NTFS file ID (`FILE_OPEN_BY_FILE_ID`).
+pub fn open_by_file_id(
+    root: &OwnedHandle,
+    file_id: i64,
+    desired_access: W32Fs::FILE_ACCESS_RIGHTS,
+    create_options: FileSystem::NTCREATEFILE_CREATE_OPTIONS,
+) -> lx::Result<OwnedHandle> {
+    let id_u64 = file_id as u64;
+    let mut id_words: [u16; 4] = [
+        (id_u64 & 0xffff) as u16,
+        ((id_u64 >> 16) & 0xffff) as u16,
+        ((id_u64 >> 32) & 0xffff) as u16,
+        ((id_u64 >> 48) & 0xffff) as u16,
+    ];
+    let mut name = Foundation::UNICODE_STRING {
+        Length: size_of_val(&id_words) as u16,
+        MaximumLength: size_of_val(&id_words) as u16,
+        Buffer: ::windows::core::PWSTR(id_words.as_mut_ptr()),
+    };
+    let oa = Wdk::Foundation::OBJECT_ATTRIBUTES {
+        Length: size_of::<Wdk::Foundation::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: Foundation::HANDLE(root.as_raw_handle()),
+        ObjectName: &mut name,
+        Attributes: Foundation::OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: ptr::null_mut(),
+        SecurityQualityOfService: ptr::null_mut(),
+    };
+    let mut handle = Default::default();
+    let mut iosb = Default::default();
+    // SAFETY: `oa` and `name` (backed by `id_words`) remain valid throughout `NtCreateFile`.
+    unsafe {
+        let status = FileSystem::NtCreateFile(
+            &mut handle,
+            desired_access | W32Fs::SYNCHRONIZE,
+            &oa,
+            &mut iosb,
+            None,
+            Default::default(),
+            W32Fs::FILE_SHARE_READ | W32Fs::FILE_SHARE_WRITE | W32Fs::FILE_SHARE_DELETE,
+            FileSystem::FILE_OPEN,
+            create_options
+                | FileSystem::FILE_OPEN_BY_FILE_ID
+                | FileSystem::FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        );
+        let _ = check_status(status)?;
+        Ok(OwnedHandle::from_raw_handle(handle.0))
+    }
+}
+
 // Get a token that can be used for a user-mode access check.
 fn get_token_for_access_check() -> lx::Result<OwnedHandle> {
     let mut client_token_raw = Foundation::HANDLE::default();

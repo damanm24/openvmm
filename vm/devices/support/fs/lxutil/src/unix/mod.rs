@@ -8,16 +8,33 @@
 pub(crate) mod path;
 mod util;
 
+use crate::CaptureIdentityError;
+use crate::InodeIdentity;
+use crate::RestoreInodeError;
 use crate::SetAttributes;
 use lx::StatEx;
 use std::ffi;
 use std::os::unix::prelude::*;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 // Unix implementation of LxVolume.
 // See crate::LxVolume for more detailed comments.
 pub struct LxVolume {
     root: std::fs::File,
+    root_path: PathBuf,
+    /// True when both `name_to_handle_at` and `open_by_handle_at` succeed on
+    /// this volume (requires `CAP_DAC_READ_SEARCH` + exportable filesystem).
+    /// Mirrors `virtiofsd --inode-file-handles=prefer`.
+    supports_file_handles: bool,
+    /// Active `O_PATH` inode fds held by `LxInode`s on this volume.
+    open_inode_fds: Arc<AtomicUsize>,
+    /// Conservative per-volume cap on retained `O_PATH` inode fds
+    /// (mitigating CVE-2020-10717 FD exhaustion).
+    max_inode_fds: usize,
 }
 
 impl LxVolume {
@@ -41,7 +58,99 @@ impl LxVolume {
         // A missing syscall or a seccomp denial must fail setup, not a later guest request.
         util::openat(&root, Path::new(""), libc::O_PATH | libc::O_DIRECTORY, None)
             .map_err(super::VolumeError::ConstrainedOpen)?;
-        Ok(Self { root })
+
+        let canonical_root = std::fs::read_link(util::get_proc_fd_path(&root))
+            .unwrap_or_else(|_| root_path.to_path_buf());
+        let supports_file_handles = util::name_to_handle_at(&root)
+            .and_then(|(htype, bytes)| util::open_by_handle_at(&root, htype, &bytes))
+            .is_ok();
+
+        Ok(Self {
+            root,
+            root_path: canonical_root,
+            supports_file_handles,
+            open_inode_fds: Arc::new(AtomicUsize::new(0)),
+            max_inode_fds: util::max_inode_fds_from_rlimit(),
+        })
+    }
+
+    fn try_acquire_inode_fd_slot(&self) -> lx::Result<()> {
+        let prev = self.open_inode_fds.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.max_inode_fds {
+            self.open_inode_fds.fetch_sub(1, Ordering::AcqRel);
+            return Err(lx::Error::EMFILE);
+        }
+        Ok(())
+    }
+
+    fn inode_from_opath(&self, fd: std::fs::File) -> lx::Result<(LxInode, lx::Stat)> {
+        let stat: lx::Stat = util::stat_at(&fd, Path::new(""))?.into();
+        let inode_nr = stat.inode_nr;
+        let file_type = stat.mode & lx::S_IFMT;
+        if self.supports_file_handles {
+            if let Ok((handle_type, bytes)) = util::name_to_handle_at(&fd) {
+                // Drop `fd` immediately so zero FDs are held per cached inode.
+                drop(fd);
+                return Ok((
+                    LxInode {
+                        backing: UnixInodeBacking::FileHandle { handle_type, bytes },
+                        inode_nr,
+                        file_type,
+                    },
+                    stat,
+                ));
+            }
+        }
+        self.try_acquire_inode_fd_slot()?;
+        Ok((
+            LxInode {
+                backing: UnixInodeBacking::PathFd {
+                    fd,
+                    counter: Arc::clone(&self.open_inode_fds),
+                },
+                inode_nr,
+                file_type,
+            },
+            stat,
+        ))
+    }
+
+    pub fn root_inode(&self) -> lx::Result<(LxInode, lx::Stat)> {
+        let fd = util::openat(
+            &self.root,
+            Path::new(""),
+            libc::O_PATH | libc::O_DIRECTORY,
+            None,
+        )?;
+        self.inode_from_opath(fd)
+    }
+
+    pub fn reopen_inode(
+        &self,
+        identity: &InodeIdentity,
+    ) -> Result<(LxInode, lx::Stat), RestoreInodeError> {
+        let fd = match identity {
+            InodeIdentity::LinuxFileHandle {
+                handle_type, bytes, ..
+            } => util::open_by_handle_at(&self.root, *handle_type, bytes)?,
+            InodeIdentity::RelativePath { path, .. } => {
+                util::openat(&self.root, path, libc::O_PATH, None)?
+            }
+            InodeIdentity::WindowsFileId { .. } => {
+                return Err(RestoreInodeError::UnsupportedIdentity);
+            }
+        };
+        let stat: lx::Stat = util::stat_at(&fd, Path::new(""))?.into();
+        if stat.inode_nr != identity.inode_nr() {
+            return Err(RestoreInodeError::IdentityMismatch {
+                expected_ino: identity.inode_nr(),
+                actual_ino: stat.inode_nr,
+            });
+        }
+        if stat.mode & lx::S_IFMT != identity.file_type() {
+            return Err(RestoreInodeError::FileTypeMismatch);
+        }
+        Ok(self.inode_from_opath(fd)?)
     }
 
     pub fn supports_stable_file_id(&self) -> bool {
@@ -390,6 +499,425 @@ impl LxVolume {
         }
 
         Ok(())
+    }
+}
+
+enum UnixInodeBacking {
+    /// Zero-FD file handle (`virtiofsd --inode-file-handles=prefer`).
+    FileHandle { handle_type: i32, bytes: Vec<u8> },
+    /// Unprivileged fallback: bounded `O_PATH` fd counted against
+    /// `LxVolume::open_inode_fds`.
+    PathFd {
+        fd: std::fs::File,
+        counter: Arc<AtomicUsize>,
+    },
+}
+
+impl Drop for UnixInodeBacking {
+    fn drop(&mut self) {
+        if let Self::PathFd { counter, .. } = self {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Borrowed or temporarily reopened `O_PATH` fd for an [`LxInode`] operation.
+enum InodeFd<'a> {
+    Borrowed(&'a std::fs::File),
+    Owned(std::fs::File),
+}
+
+impl InodeFd<'_> {
+    fn as_file(&self) -> &std::fs::File {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::Owned(f) => f,
+        }
+    }
+}
+
+pub struct LxInode {
+    backing: UnixInodeBacking,
+    inode_nr: lx::ino_t,
+    file_type: lx::mode_t,
+}
+
+impl LxInode {
+    fn acquire_fd<'a>(&'a self, volume: &LxVolume) -> lx::Result<InodeFd<'a>> {
+        match &self.backing {
+            UnixInodeBacking::PathFd { fd, .. } => Ok(InodeFd::Borrowed(fd)),
+            UnixInodeBacking::FileHandle { handle_type, bytes } => Ok(InodeFd::Owned(
+                util::open_by_handle_at(&volume.root, *handle_type, bytes)?,
+            )),
+        }
+    }
+
+    fn validate_child_name(name: &lx::LxStr) -> lx::Result<(&Path, ffi::CString)> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(lx::Error::EINVAL);
+        }
+        let cstr = util::create_cstr(bytes)?;
+        let path = Path::new(ffi::OsStr::from_bytes(bytes));
+        Ok((path, cstr))
+    }
+
+    pub fn lookup(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<(Self, lx::Stat)> {
+        let (path, _) = Self::validate_child_name(name)?;
+        let dir = self.acquire_fd(volume)?;
+        let child_fd = util::openat(dir.as_file(), path, libc::O_PATH, None)?;
+        volume.inode_from_opath(child_fd)
+    }
+
+    pub fn open(&self, volume: &LxVolume, flags: i32) -> lx::Result<LxFile> {
+        if lx::s_islnk(self.file_type) {
+            return Err(lx::Error::ELOOP);
+        }
+        let fd = self.acquire_fd(volume)?;
+        let file = util::reopen_opath_no_symlink(fd.as_file(), flags)?;
+        Ok(LxFile {
+            fd: file,
+            enumerator: None,
+        })
+    }
+
+    pub fn create(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        flags: i32,
+        options: super::LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat, LxFile)> {
+        let (path, _) = Self::validate_child_name(name)?;
+        let dir = self.acquire_fd(volume)?;
+        let file = util::openat(dir.as_file(), path, flags | libc::O_CREAT, Some(options))?;
+        let opath_fd = util::openat(dir.as_file(), path, libc::O_PATH, None)?;
+        let (inode, stat) = volume.inode_from_opath(opath_fd)?;
+        Ok((
+            inode,
+            stat,
+            LxFile {
+                fd: file,
+                enumerator: None,
+            },
+        ))
+    }
+
+    pub fn mkdir(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: super::LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (path, cstr) = Self::validate_child_name(name)?;
+        let dir = self.acquire_fd(volume)?;
+        // SAFETY: Calling libc `mkdirat` with valid dirfd and NUL-terminated name.
+        unsafe {
+            util::check_lx_errno(libc::mkdirat(
+                dir.as_file().as_raw_fd(),
+                cstr.as_ptr(),
+                options.mode,
+            ))?;
+        }
+        let child_fd = util::openat(dir.as_file(), path, libc::O_PATH, None)?;
+        volume.inode_from_opath(child_fd)
+    }
+
+    pub fn mknod(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: super::LxCreateOptions,
+        device_id: lx::dev_t,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (path, cstr) = Self::validate_child_name(name)?;
+        let dir = self.acquire_fd(volume)?;
+        // SAFETY: Calling libc `mknodat` with valid dirfd and NUL-terminated name.
+        unsafe {
+            util::check_lx_errno(libc::mknodat(
+                dir.as_file().as_raw_fd(),
+                cstr.as_ptr(),
+                options.mode,
+                device_id as u64,
+            ))?;
+        }
+        let child_fd = util::openat(dir.as_file(), path, libc::O_PATH, None)?;
+        volume.inode_from_opath(child_fd)
+    }
+
+    pub fn symlink(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        target: &lx::LxStr,
+        _options: super::LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (path, cstr) = Self::validate_child_name(name)?;
+        let target = util::create_cstr(target.as_bytes())?;
+        let dir = self.acquire_fd(volume)?;
+        // SAFETY: Calling libc `symlinkat` with valid dirfd and NUL-terminated strings.
+        unsafe {
+            util::check_lx_errno(libc::symlinkat(
+                target.as_ptr(),
+                dir.as_file().as_raw_fd(),
+                cstr.as_ptr(),
+            ))?;
+        }
+        let child_fd = util::openat(dir.as_file(), path, libc::O_PATH, None)?;
+        volume.inode_from_opath(child_fd)
+    }
+
+    pub fn link(&self, volume: &LxVolume, name: &lx::LxStr, target: &Self) -> lx::Result<lx::Stat> {
+        let (_, cstr) = Self::validate_child_name(name)?;
+        let dir = self.acquire_fd(volume)?;
+        let target_fd = target.acquire_fd(volume)?;
+        let empty = c"";
+        // SAFETY: Try `AT_EMPTY_PATH` first (works with CAP_DAC_READ_SEARCH);
+        // fall back to linking via `/proc/self/fd/<fd>` with `AT_SYMLINK_FOLLOW`
+        // (same technique as `virtiofsd`) for unprivileged callers.
+        let res = unsafe {
+            libc::linkat(
+                target_fd.as_file().as_raw_fd(),
+                empty.as_ptr(),
+                dir.as_file().as_raw_fd(),
+                cstr.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            )
+        };
+        if res < 0 {
+            let err = lx::Error::last_os_error();
+            if err == lx::Error::ENOENT || err == lx::Error::EPERM {
+                let proc_path = util::path_to_cstr(&util::get_proc_fd_path(target_fd.as_file()))?;
+                // SAFETY: `proc_path` and `cstr` are valid NUL-terminated strings.
+                unsafe {
+                    util::check_lx_errno(libc::linkat(
+                        libc::AT_FDCWD,
+                        proc_path.as_ptr(),
+                        dir.as_file().as_raw_fd(),
+                        cstr.as_ptr(),
+                        libc::AT_SYMLINK_FOLLOW,
+                    ))?;
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        util::stat_at(target_fd.as_file(), Path::new("")).map(|s| s.into())
+    }
+
+    pub fn unlink(&self, volume: &LxVolume, name: &lx::LxStr, flags: i32) -> lx::Result<()> {
+        let (_, cstr) = Self::validate_child_name(name)?;
+        let dir = self.acquire_fd(volume)?;
+        // SAFETY: Calling libc `unlinkat` with valid dirfd and NUL-terminated name.
+        unsafe {
+            util::check_lx_errno(libc::unlinkat(
+                dir.as_file().as_raw_fd(),
+                cstr.as_ptr(),
+                flags,
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn rename(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        new_parent: &Self,
+        new_name: &lx::LxStr,
+        flags: u32,
+    ) -> lx::Result<()> {
+        let (_, cstr) = Self::validate_child_name(name)?;
+        let (_, new_cstr) = Self::validate_child_name(new_name)?;
+        let dir = self.acquire_fd(volume)?;
+        let new_dir = new_parent.acquire_fd(volume)?;
+        // SAFETY: Calling `SYS_renameat2` with valid dirfds and NUL-terminated names.
+        unsafe {
+            util::check_lx_errno(libc::syscall(
+                libc::SYS_renameat2,
+                dir.as_file().as_raw_fd(),
+                cstr.as_ptr(),
+                new_dir.as_file().as_raw_fd(),
+                new_cstr.as_ptr(),
+                flags,
+            ) as libc::c_int)?;
+        }
+        Ok(())
+    }
+
+    pub fn stat(&self, volume: &LxVolume) -> lx::Result<lx::Stat> {
+        self.statx(volume).map(Into::into)
+    }
+
+    pub fn statx(&self, volume: &LxVolume) -> lx::Result<StatEx> {
+        let fd = self.acquire_fd(volume)?;
+        util::stat_at(fd.as_file(), Path::new(""))
+    }
+
+    pub fn set_attr(&self, volume: &LxVolume, attr: SetAttributes) -> lx::Result<lx::Stat> {
+        let fd = self.acquire_fd(volume)?;
+        util::set_attr_opath(fd.as_file(), &attr)?;
+        util::stat_at(fd.as_file(), Path::new("")).map(Into::into)
+    }
+
+    pub fn read_link(&self, volume: &LxVolume) -> lx::Result<lx::LxString> {
+        let fd = self.acquire_fd(volume)?;
+        let empty = c"";
+        let mut buffer = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `readlinkat(fd, "", ...)` works directly on `O_PATH` symlink fds.
+        let size = unsafe {
+            util::check_lx_errno(libc::readlinkat(
+                fd.as_file().as_raw_fd(),
+                empty.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            ))?
+        };
+        Ok(lx::LxString::from_vec(Vec::from(&buffer[..size as usize])))
+    }
+
+    pub fn stat_fs(&self, volume: &LxVolume) -> lx::Result<lx::StatFs> {
+        let fd = self.acquire_fd(volume)?;
+        util::stat_fs(fd.as_file())
+    }
+
+    pub fn get_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: Option<&mut [u8]>,
+    ) -> lx::Result<usize> {
+        let fd = self.acquire_fd(volume)?;
+        if lx::s_islnk(self.file_type) {
+            return Err(lx::Error::ENODATA);
+        }
+        let path = util::path_to_cstr(&util::get_proc_fd_path(fd.as_file()))?;
+        let name = util::create_cstr(name.as_bytes())?;
+        let (value_ptr, size) = if let Some(value) = value {
+            (value.as_mut_ptr(), value.len())
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
+        // SAFETY: `path` and `name` are valid NUL-terminated strings.
+        let size = unsafe {
+            util::check_lx_errno(libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value_ptr.cast::<ffi::c_void>(),
+                size,
+            ))?
+        };
+        Ok(size as usize)
+    }
+
+    pub fn set_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: &[u8],
+        flags: i32,
+    ) -> lx::Result<()> {
+        let fd = self.acquire_fd(volume)?;
+        if lx::s_islnk(self.file_type) {
+            return Err(lx::Error::EPERM);
+        }
+        let path = util::path_to_cstr(&util::get_proc_fd_path(fd.as_file()))?;
+        let name = util::create_cstr(name.as_bytes())?;
+        // SAFETY: `path`, `name`, and `value` are valid for the duration of the syscall.
+        unsafe {
+            util::check_lx_errno(libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast::<ffi::c_void>(),
+                value.len(),
+                flags,
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn list_xattr(&self, volume: &LxVolume, list: Option<&mut [u8]>) -> lx::Result<usize> {
+        let fd = self.acquire_fd(volume)?;
+        if lx::s_islnk(self.file_type) {
+            return Ok(0);
+        }
+        let path = util::path_to_cstr(&util::get_proc_fd_path(fd.as_file()))?;
+        let (list_ptr, size) = if let Some(list) = list {
+            (list.as_mut_ptr(), list.len())
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
+        // SAFETY: `path` is a valid NUL-terminated string.
+        let size =
+            unsafe { util::check_lx_errno(libc::listxattr(path.as_ptr(), list_ptr.cast(), size))? };
+        Ok(size as usize)
+    }
+
+    pub fn remove_xattr(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<()> {
+        let fd = self.acquire_fd(volume)?;
+        if lx::s_islnk(self.file_type) {
+            return Err(lx::Error::EPERM);
+        }
+        let path = util::path_to_cstr(&util::get_proc_fd_path(fd.as_file()))?;
+        let name = util::create_cstr(name.as_bytes())?;
+        // SAFETY: `path` and `name` are valid NUL-terminated strings.
+        unsafe {
+            util::check_lx_errno(libc::removexattr(path.as_ptr(), name.as_ptr()))?;
+        }
+        Ok(())
+    }
+
+    pub fn capture_identity(
+        &self,
+        volume: &LxVolume,
+    ) -> Result<InodeIdentity, CaptureIdentityError> {
+        if let UnixInodeBacking::FileHandle { handle_type, bytes } = &self.backing {
+            // Verify the object still has a surviving link on disk.
+            let fd = self.acquire_fd(volume)?;
+            let stat = util::stat_at(fd.as_file(), Path::new(""))?;
+            if stat.link_count == 0 {
+                return Err(CaptureIdentityError::Unlinked);
+            }
+            return Ok(InodeIdentity::LinuxFileHandle {
+                handle_type: *handle_type,
+                bytes: bytes.clone(),
+                inode_nr: self.inode_nr,
+                file_type: self.file_type,
+            });
+        }
+
+        let fd = self.acquire_fd(volume)?;
+        let stat = util::stat_at(fd.as_file(), Path::new(""))?;
+        if stat.link_count == 0 {
+            return Err(CaptureIdentityError::Unlinked);
+        }
+
+        // Prefer kernel file handles when supported for restore.
+        if volume.supports_file_handles {
+            if let Ok((handle_type, bytes)) = util::name_to_handle_at(fd.as_file()) {
+                return Ok(InodeIdentity::LinuxFileHandle {
+                    handle_type,
+                    bytes,
+                    inode_nr: self.inode_nr,
+                    file_type: self.file_type,
+                });
+            }
+        }
+
+        // Unprivileged fallback: resolve current path from `/proc/self/fd/<fd>`.
+        let link = std::fs::read_link(util::get_proc_fd_path(fd.as_file()))
+            .map_err(|e| CaptureIdentityError::Io(lx::Error::from(e)))?;
+        if link.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            return Err(CaptureIdentityError::Unlinked);
+        }
+        let rel = link
+            .strip_prefix(&volume.root_path)
+            .map_err(|_| CaptureIdentityError::OutsideVolume)?;
+        Ok(InodeIdentity::RelativePath {
+            path: rel.to_path_buf(),
+            inode_nr: self.inode_nr,
+            file_type: self.file_type,
+        })
     }
 }
 

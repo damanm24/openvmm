@@ -663,16 +663,26 @@ fn final_symlinks_are_not_opened_or_created() {
         let (link, _) = root
             .symlink("link".as_ref(), "target".as_ref(), 0, 0)
             .unwrap();
-        for inode in [std::sync::Arc::new(link), std::sync::Arc::new(stale)] {
-            for flags in [
-                lx::O_RDONLY,
-                lx::O_WRONLY,
-                lx::O_RDWR,
-                lx::O_WRONLY | lx::O_TRUNC,
-            ] {
-                assert_eq!(inode.clone().open(flags).err().unwrap(), lx::Error::ELOOP);
-            }
+        let link = std::sync::Arc::new(link);
+        for flags in [
+            lx::O_RDONLY,
+            lx::O_WRONLY,
+            lx::O_RDWR,
+            lx::O_WRONLY | lx::O_TRUNC,
+        ] {
+            assert_eq!(link.clone().open(flags).err().unwrap(), lx::Error::ELOOP);
         }
+        // `stale` remains pinned to the original regular file (now named `original`)
+        // rather than following the replacement symlink at `stale`.
+        let stale = std::sync::Arc::new(stale);
+        let opened = stale.open(lx::O_RDONLY).unwrap();
+        let mut buf = [0u8; 8];
+        let n = opened.read(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n], b"original");
+        assert_eq!(
+            std::fs::read(tmp.path().join("target")).unwrap(),
+            b"unchanged"
+        );
         for name in ["link", "stale"] {
             for flags in [
                 lx::O_RDONLY,
@@ -907,8 +917,14 @@ fn replaced_regular_file_does_not_wait_for_fifo_peer() {
         )
         .unwrap();
 
-    drop(inode.clone().open(lx::O_RDONLY).unwrap());
-    assert_eq!(inode.open(lx::O_WRONLY).err().unwrap(), lx::Error::ENXIO);
+    // Looking up the replacement FIFO itself must not block for a peer.
+    let (fifo, _) = root.lookup_child("file".as_ref()).unwrap();
+    let fifo = std::sync::Arc::new(fifo);
+    drop(fifo.clone().open(lx::O_RDONLY).unwrap());
+    assert_eq!(fifo.open(lx::O_WRONLY).err().unwrap(), lx::Error::ENXIO);
+    // The original `inode` stays pinned to the unlinked regular file rather
+    // than opening the replacement FIFO.
+    drop(inode.open(lx::O_RDONLY).unwrap());
     assert_eq!(
         root.create("file".as_ref(), lx::O_WRONLY, 0o600, 0, 0)
             .err()
@@ -945,21 +961,20 @@ fn stale_directory_paths_do_not_follow_native_links() {
         std::os::windows::fs::symlink_dir(outside.path(), tmp.path().join("parent")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("parent")).unwrap();
-        assert_eq!(
-            parent
-                .create("file".as_ref(), lx::O_WRONLY | lx::O_TRUNC, 0o666, 0, 0)
-                .err()
-                .unwrap(),
-            lx::Error::ELOOP
-        );
-        assert_eq!(
-            std::sync::Arc::new(file).open(lx::O_WRONLY).err().unwrap(),
-            lx::Error::ELOOP
-        );
+        // `parent` and `file` stay pinned to the renamed directory (`old`) inside
+        // the share and never traverse the replacement symlink to `outside`.
+        let (_, _, created) = parent
+            .create("file".as_ref(), lx::O_WRONLY | lx::O_TRUNC, 0o666, 0, 0)
+            .unwrap();
+        drop(created);
+        drop(std::sync::Arc::new(file).open(lx::O_WRONLY).unwrap());
         let error = root
             .rename("old".as_ref(), &parent, "renamed".as_ref(), 0)
             .unwrap_err();
-        assert!(matches!(error, lx::Error::ENOTDIR | lx::Error::ELOOP));
+        assert!(matches!(
+            error,
+            lx::Error::EINVAL | lx::Error::ENOTDIR | lx::Error::ELOOP
+        ));
         assert_eq!(
             std::fs::read(outside.path().join("file")).unwrap(),
             b"outside"

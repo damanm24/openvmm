@@ -259,7 +259,7 @@ impl Fuse for VirtioFs {
         // on the inode number (if this is a non-exclusive create), so make sure to associate the
         // file with the returned inode.
         let (new_inode, node_id) = inode_reservation.insert(new_inode)?;
-        let file = VirtioFsFile::new(file, new_inode);
+        let file = VirtioFsFile::new(file, new_inode, options);
         let fh = file_reservation.insert(file)?;
         Ok(CreateOut {
             entry: fuse_entry_out::new(node_id, ENTRY_TIMEOUT, ATTRIBUTE_TIMEOUT, attr),
@@ -879,6 +879,32 @@ impl<T> HandleMap<T> {
         self.next_handle = self.initial_handle;
         self.generation = Arc::new(());
     }
+
+    pub fn next_handle(&self) -> u64 {
+        self.next_handle
+    }
+
+    pub fn set_next_handle(&mut self, next_handle: u64) {
+        self.next_handle = next_handle;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
+        self.values.iter().map(|(&k, v)| (k, v))
+    }
+
+    pub fn insert_at(&mut self, handle: u64, value: T) -> Result<(), ()> {
+        match self.values.entry(handle) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
 }
 
 /// Assigns node IDs to inodes, and keeps track of in-use inodes by their actual inode number.
@@ -1053,6 +1079,261 @@ impl InodeMap {
         self.inodes_by_key.clear();
         let key = root_inode.dedup_key();
         self.inodes_by_key.insert(key, (root_inode, FUSE_ROOT_ID));
+    }
+}
+
+/// Saved snapshot of a single FUSE inode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedInode {
+    /// FUSE node ID (`FUSE_ROOT_ID` for root).
+    pub node_id: u64,
+    /// Lookup reference count (`0` for `FORGET`-evicted inodes still retained
+    /// by an open file handle).
+    pub lookup_count: u64,
+    /// Durable host identity used to reopen the object on restore.
+    pub identity: lxutil::InodeIdentity,
+}
+
+/// Saved snapshot of a single open FUSE file handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedFile {
+    /// FUSE file handle (`fh`).
+    pub fh: u64,
+    /// Node ID of the inode backing this open file.
+    pub node_id: u64,
+    /// Open flags (without creation/truncation bits) used to reopen the file.
+    pub open_flags: i32,
+}
+
+/// Serializable filesystem state of a direct (single-volume) [`VirtioFs`].
+///
+/// Pairs with `fuse::SessionState` to support microVM snapshot/restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedVirtioFs {
+    /// Next FUSE node ID to allocate.
+    pub next_node_id: u64,
+    /// Next FUSE file handle to allocate.
+    pub next_fh: u64,
+    /// Saved live inodes (and any `FORGET`-evicted inodes still referenced by
+    /// an open file).
+    pub inodes: Vec<SavedInode>,
+    /// Saved open file handles.
+    pub files: Vec<SavedFile>,
+}
+
+/// Errors saving [`VirtioFs`] state.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveFsError {
+    /// Saving aggregate (multi-share) filesystems is not yet supported.
+    #[error("saving aggregate virtio-fs state is not supported")]
+    AggregateNotSupported,
+    /// Failed to capture a durable host identity for a live inode.
+    #[error("failed to capture identity for inode {node_id}")]
+    CaptureInode {
+        /// FUSE node ID whose identity could not be captured.
+        node_id: u64,
+        /// Underlying capture error.
+        #[source]
+        source: lxutil::CaptureIdentityError,
+    },
+}
+
+/// Errors restoring [`VirtioFs`] state.
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreFsError {
+    /// Restoring aggregate (multi-share) filesystems is not yet supported.
+    #[error("restoring aggregate virtio-fs state is not supported")]
+    AggregateNotSupported,
+    /// Destination filesystem already has live state (must be newly created or
+    /// destroyed/reset before restore).
+    #[error("destination virtio-fs already has active inodes or open files")]
+    AlreadyPopulated,
+    /// Saved state contained duplicate or unknown node/file IDs.
+    #[error("invalid saved virtio-fs state: {0}")]
+    InvalidState(&'static str),
+    /// Failed to reopen a saved inode on the host filesystem.
+    #[error("failed to restore inode {node_id}")]
+    RestoreInode {
+        /// FUSE node ID that failed to reopen.
+        node_id: u64,
+        /// Underlying restore error.
+        #[source]
+        source: lxutil::RestoreInodeError,
+    },
+    /// Failed to reopen a saved open file handle.
+    #[error("failed to restore file handle {fh} for inode {node_id}")]
+    RestoreFile {
+        /// FUSE file handle that failed to reopen.
+        fh: u64,
+        /// Backing FUSE node ID.
+        node_id: u64,
+        /// Underlying OS error.
+        #[source]
+        source: lx::Error,
+    },
+}
+
+impl VirtioFs {
+    /// Captures the live inodes and open file handles of a direct [`VirtioFs`]
+    /// for snapshot/restore.
+    ///
+    /// Callers must quiesce all virtio-fs request queues before calling this.
+    pub fn save_state(&self) -> Result<SavedVirtioFs, SaveFsError> {
+        if matches!(self.inner.mode, VirtioFsMode::Aggregate(_)) {
+            return Err(SaveFsError::AggregateNotSupported);
+        }
+
+        let inodes = self.inner.inodes.read();
+        let files = self.inner.files.read();
+
+        let mut saved_inodes = Vec::with_capacity(inodes.inodes_by_node_id.len());
+        let mut ptr_to_node_id: HashMap<*const VirtioFsInode, u64> = HashMap::new();
+        for (node_id, inode) in inodes.inodes_by_node_id.iter() {
+            let identity = inode
+                .capture_identity()
+                .map_err(|source| SaveFsError::CaptureInode { node_id, source })?;
+            ptr_to_node_id.insert(Arc::as_ptr(inode), node_id);
+            saved_inodes.push(SavedInode {
+                node_id,
+                lookup_count: inode.lookup_count(),
+                identity,
+            });
+        }
+
+        let mut next_synthetic_id = inodes.inodes_by_node_id.next_handle();
+        let mut saved_files = Vec::with_capacity(files.len());
+        for (fh, file) in files.iter() {
+            let inode = file.inode_arc();
+            let node_id = if let Some(&id) = ptr_to_node_id.get(&Arc::as_ptr(inode)) {
+                id
+            } else {
+                // Handle outlived FORGET: assign a synthetic node_id with
+                // lookup_count == 0 so restore recreates the backing inode
+                // without exposing it in `InodeMap`.
+                let id = next_synthetic_id;
+                next_synthetic_id = next_synthetic_id.checked_add(1).unwrap_or(0);
+                let identity =
+                    inode
+                        .capture_identity()
+                        .map_err(|source| SaveFsError::CaptureInode {
+                            node_id: id,
+                            source,
+                        })?;
+                ptr_to_node_id.insert(Arc::as_ptr(inode), id);
+                saved_inodes.push(SavedInode {
+                    node_id: id,
+                    lookup_count: 0,
+                    identity,
+                });
+                id
+            };
+            saved_files.push(SavedFile {
+                fh,
+                node_id,
+                open_flags: file.open_flags(),
+            });
+        }
+
+        saved_inodes.sort_by_key(|n| n.node_id);
+        saved_files.sort_by_key(|f| f.fh);
+
+        Ok(SavedVirtioFs {
+            next_node_id: inodes.inodes_by_node_id.next_handle(),
+            next_fh: files.next_handle(),
+            inodes: saved_inodes,
+            files: saved_files,
+        })
+    }
+
+    /// Restores inodes and open file handles into a clean/reset direct
+    /// [`VirtioFs`].
+    ///
+    /// Fails atomically without mutating live state if any saved inode or file
+    /// fails to reopen or fails identity validation.
+    pub fn restore_state(&self, saved: &SavedVirtioFs) -> Result<(), RestoreFsError> {
+        if matches!(self.inner.mode, VirtioFsMode::Aggregate(_)) {
+            return Err(RestoreFsError::AggregateNotSupported);
+        }
+
+        let mut inodes = self.inner.inodes.write();
+        let mut files = self.inner.files.write();
+
+        // Destination must be clean (only the root inode, no open files).
+        if files.len() > 0 || inodes.inodes_by_node_id.len() > 1 {
+            return Err(RestoreFsError::AlreadyPopulated);
+        }
+        let root_volume = inodes
+            .get(FUSE_ROOT_ID)
+            .ok_or(RestoreFsError::InvalidState("missing root inode"))?
+            .volume
+            .clone();
+
+        let mut new_inodes = InodeMap::new(false);
+        let mut restored_by_id: HashMap<u64, Arc<VirtioFsInode>> =
+            HashMap::with_capacity(saved.inodes.len());
+
+        for saved_inode in &saved.inodes {
+            let (inode, _) = VirtioFsInode::restore(
+                Arc::clone(&root_volume),
+                &saved_inode.identity,
+                saved_inode.lookup_count,
+            )
+            .map_err(|source| RestoreFsError::RestoreInode {
+                node_id: saved_inode.node_id,
+                source,
+            })?;
+            let inode = Arc::new(inode);
+            if restored_by_id
+                .insert(saved_inode.node_id, Arc::clone(&inode))
+                .is_some()
+            {
+                return Err(RestoreFsError::InvalidState("duplicate saved node_id"));
+            }
+            if saved_inode.lookup_count > 0 || saved_inode.node_id == FUSE_ROOT_ID {
+                new_inodes
+                    .inodes_by_node_id
+                    .insert_at(saved_inode.node_id, Arc::clone(&inode))
+                    .map_err(|()| RestoreFsError::InvalidState("duplicate node_id in map"))?;
+                new_inodes
+                    .inodes_by_key
+                    .insert(inode.dedup_key(), (inode, saved_inode.node_id));
+            }
+        }
+
+        if new_inodes.get(FUSE_ROOT_ID).is_none() {
+            return Err(RestoreFsError::InvalidState(
+                "saved state missing root inode",
+            ));
+        }
+        new_inodes
+            .inodes_by_node_id
+            .set_next_handle(saved.next_node_id);
+
+        let mut new_files = HandleMap::new();
+        for saved_file in &saved.files {
+            let inode =
+                restored_by_id
+                    .get(&saved_file.node_id)
+                    .ok_or(RestoreFsError::InvalidState(
+                        "saved file references unknown node_id",
+                    ))?;
+            let file = Arc::clone(inode)
+                .open(saved_file.open_flags)
+                .map_err(|source| RestoreFsError::RestoreFile {
+                    fh: saved_file.fh,
+                    node_id: saved_file.node_id,
+                    source,
+                })?;
+            new_files
+                .insert_at(saved_file.fh, Arc::new(file))
+                .map_err(|()| RestoreFsError::InvalidState("duplicate saved fh"))?;
+        }
+        new_files.set_next_handle(saved.next_fh);
+
+        // Commit atomically after all reopens succeed.
+        *inodes = new_inodes;
+        *files = new_files;
+        Ok(())
     }
 }
 
@@ -1768,6 +2049,129 @@ mod tests {
         handles.release_reservation(&stale);
         assert!(handles.insert_reserved(&current, "current").is_ok());
         assert_eq!(handles.insert("next"), Some(8));
+    }
+
+    #[test]
+    fn node_ops_survive_hardlink_unlink_without_relookup() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("original"), b"hello").unwrap();
+        let fs = VirtioFs::new(root.path(), None).unwrap();
+
+        let entry = fs
+            .lookup(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"original"))
+            .unwrap();
+        let node_id = entry.nodeid;
+
+        // Create hard link `alias`, then unlink `original`.
+        fs.link(
+            &request(FUSE_ROOT_ID),
+            lx::LxStr::from_bytes(b"alias"),
+            node_id,
+        )
+        .unwrap();
+        fs.unlink(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"original"))
+            .unwrap();
+
+        // Node-based getattr and open must still reach the surviving alias
+        // without any intervening LOOKUP.
+        let attr = fs.get_attr(&request(node_id), 0, 0).unwrap();
+        assert_eq!(attr.attr.size, 5);
+
+        let open = fs.open(&request(node_id), lx::O_RDONLY as u32).unwrap();
+        let read_arg = fuse_read_in {
+            fh: open.fh,
+            offset: 0,
+            size: 16,
+            ..fuse_read_in::new_zeroed()
+        };
+        let data = fs.read(&request(node_id), &read_arg).unwrap();
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn node_ops_survive_ancestor_directory_rename_without_relookup() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir_a")).unwrap();
+        std::fs::write(root.path().join("dir_a").join("child"), b"moved").unwrap();
+        let fs = VirtioFs::new(root.path(), None).unwrap();
+
+        let dir_entry = fs
+            .lookup(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"dir_a"))
+            .unwrap();
+        let child_entry = fs
+            .lookup(&request(dir_entry.nodeid), lx::LxStr::from_bytes(b"child"))
+            .unwrap();
+
+        // Rename ancestor directory `dir_a` -> `dir_b`.
+        fs.rename(
+            &request(FUSE_ROOT_ID),
+            lx::LxStr::from_bytes(b"dir_a"),
+            FUSE_ROOT_ID,
+            lx::LxStr::from_bytes(b"dir_b"),
+            0,
+        )
+        .unwrap();
+
+        // Cached child node_id must still work for node-based getattr and open.
+        let attr = fs.get_attr(&request(child_entry.nodeid), 0, 0).unwrap();
+        assert_eq!(attr.attr.size, 5);
+        let open = fs
+            .open(&request(child_entry.nodeid), lx::O_RDONLY as u32)
+            .unwrap();
+        let data = fs
+            .read(
+                &request(child_entry.nodeid),
+                &fuse_read_in {
+                    fh: open.fh,
+                    offset: 0,
+                    size: 16,
+                    ..fuse_read_in::new_zeroed()
+                },
+            )
+            .unwrap();
+        assert_eq!(data, b"moved");
+    }
+
+    #[test]
+    fn save_and_restore_preserves_inodes_and_open_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"snapshot-data").unwrap();
+        let fs = VirtioFs::new(root.path(), None).unwrap();
+
+        let entry = fs
+            .lookup(&request(FUSE_ROOT_ID), lx::LxStr::from_bytes(b"file"))
+            .unwrap();
+        let open = fs
+            .open(&request(entry.nodeid), lx::O_RDONLY as u32)
+            .unwrap();
+
+        let saved = fs.save_state().unwrap();
+
+        // Restore into a fresh VirtioFs instance pointing at the same host root.
+        let restored = VirtioFs::new(root.path(), None).unwrap();
+        restored.restore_state(&saved).unwrap();
+
+        // Restoring a second time into a populated destination must fail.
+        assert!(matches!(
+            restored.restore_state(&saved),
+            Err(super::RestoreFsError::AlreadyPopulated)
+        ));
+
+        // Existing node_id and fh must work immediately after restore.
+        let attr = restored.get_attr(&request(entry.nodeid), 0, 0).unwrap();
+        assert_eq!(attr.attr.size, 13);
+        let data = restored
+            .read(
+                &request(entry.nodeid),
+                &fuse_read_in {
+                    fh: open.fh,
+                    offset: 0,
+                    size: 32,
+                    ..fuse_read_in::new_zeroed()
+                },
+            )
+            .unwrap();
+        assert_eq!(data, b"snapshot-data");
     }
 
     #[test]

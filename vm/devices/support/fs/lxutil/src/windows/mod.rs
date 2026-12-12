@@ -14,9 +14,13 @@ mod symlink;
 mod util;
 mod xattr;
 
+use super::CaptureIdentityError;
+use super::InodeIdentity;
 use super::PathExt;
+use super::RestoreInodeError;
 use super::SetAttributes;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::ffi;
 use std::os::windows::prelude::*;
 use std::path::Component;
@@ -24,7 +28,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use windows::Wdk::Storage::FileSystem;
 use windows::Wdk::System::SystemServices;
@@ -111,12 +117,28 @@ impl VolumeState {
     }
 }
 
+const MAX_WINDOWS_INODE_HANDLES: usize = 65_536;
+
+type CachedInodeHandle = Arc<RwLock<Option<OwnedHandle>>>;
+
 // Windows implementation of LxVolume.
 // See crate::LxVolume for more detailed comments.
 pub struct LxVolume {
     root: OwnedHandle,
     root_path: PathBuf,
     state: Arc<VolumeState>,
+    /// True when `FILE_OPEN_BY_FILE_ID` is supported on this volume and
+    /// sandbox path enforcement is not enabled.
+    supports_open_by_file_id: bool,
+    /// True when local POSIX unlink/rename semantics are supported so holding
+    /// minimal inode handles does not cause Windows delete-pending issues.
+    supports_persistent_inode_handles: bool,
+    /// Active persistent minimal handles held by `LxInode`s on this volume
+    /// (bounded by `MAX_WINDOWS_INODE_HANDLES`, falling back to `FileId`).
+    open_inode_handles: Arc<AtomicUsize>,
+    /// Weak references to cached inode handles so `rename` can evict open
+    /// descendant handles on NTFS `STATUS_ACCESS_DENIED` and retry.
+    cached_inode_handles: Mutex<Vec<Weak<RwLock<Option<OwnedHandle>>>>>,
 }
 
 impl LxVolume {
@@ -150,12 +172,167 @@ impl LxVolume {
         // N.B. If this volume contains more than one file system, this value could be wrong for
         //      some queries. However, this is not the intended use of this class.
         let block_size = fs::get_fs_block_size(&root);
+        let state = VolumeState::new(fs_context, options, block_size);
+        let supports_open_by_file_id = state
+            .fs_context
+            .compatibility_flags
+            .supports_stable_file_id()
+            && !state.options.sandbox
+            && fs::query_stat_lx_information(&root, &state.fs_context)
+                .ok()
+                .and_then(|info| {
+                    util::open_by_file_id(
+                        &root,
+                        info.FileId,
+                        util::MINIMUM_PERMISSIONS,
+                        FileSystem::FILE_OPEN_REPARSE_POINT,
+                    )
+                    .ok()
+                })
+                .is_some();
+
+        let supports_persistent_inode_handles = supports_open_by_file_id
+            && state
+                .fs_context
+                .compatibility_flags
+                .supports_posix_unlink_rename();
+
         Ok(Self {
             root,
             #[expect(clippy::disallowed_methods, reason = "need actual canonical path here")]
             root_path: root_path.canonicalize()?,
-            state: VolumeState::new(fs_context, options, block_size),
+            state,
+            supports_open_by_file_id,
+            supports_persistent_inode_handles,
+            open_inode_handles: Arc::new(AtomicUsize::new(0)),
+            cached_inode_handles: Mutex::new(Vec::new()),
         })
+    }
+
+    fn try_acquire_inode_handle_slot(&self) -> bool {
+        if !self.supports_persistent_inode_handles {
+            return false;
+        }
+        let prev = self.open_inode_handles.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_WINDOWS_INODE_HANDLES {
+            self.open_inode_handles.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn backing_from_handle(&self, handle: OwnedHandle, file_id: i64) -> WindowsInodeBacking {
+        let cached = if self.try_acquire_inode_handle_slot() {
+            let slot = Arc::new(RwLock::new(Some(handle)));
+            let mut list = self.cached_inode_handles.lock();
+            if list.len() >= 1024 && list.len().is_power_of_two() {
+                list.retain(|w| w.strong_count() > 0);
+            }
+            list.push(Arc::downgrade(&slot));
+            slot
+        } else {
+            drop(handle);
+            Arc::new(RwLock::new(None))
+        };
+        WindowsInodeBacking::FileId {
+            file_id,
+            cached,
+            counter: Arc::clone(&self.open_inode_handles),
+        }
+    }
+
+    fn evict_cached_inode_handles(&self) {
+        let mut list = self.cached_inode_handles.lock();
+        list.retain(|weak| {
+            let Some(slot) = weak.upgrade() else {
+                return false;
+            };
+            if slot.write().take().is_some() {
+                self.open_inode_handles.fetch_sub(1, Ordering::AcqRel);
+            }
+            true
+        });
+    }
+
+    pub fn root_inode(&self) -> lx::Result<(LxInode, lx::Stat)> {
+        let stat = self.get_stat_by_handle(&self.root)?;
+        let backing = if self.supports_open_by_file_id {
+            if let Ok(handle) = util::reopen_file(&self.root, util::MINIMUM_PERMISSIONS) {
+                self.backing_from_handle(handle, stat.inode_nr as i64)
+            } else {
+                WindowsInodeBacking::FileId {
+                    file_id: stat.inode_nr as i64,
+                    cached: Arc::new(RwLock::new(None)),
+                    counter: Arc::clone(&self.open_inode_handles),
+                }
+            }
+        } else {
+            WindowsInodeBacking::Path(PathBuf::new())
+        };
+        Ok((
+            LxInode {
+                backing,
+                inode_nr: stat.inode_nr,
+                file_type: stat.mode & lx::S_IFMT,
+            },
+            stat,
+        ))
+    }
+
+    pub fn reopen_inode(
+        &self,
+        identity: &InodeIdentity,
+    ) -> Result<(LxInode, lx::Stat), RestoreInodeError> {
+        let (backing, stat) = match identity {
+            InodeIdentity::WindowsFileId { file_id, .. } => {
+                if !self.supports_open_by_file_id {
+                    return Err(RestoreInodeError::UnsupportedIdentity);
+                }
+                let handle = util::open_by_file_id(
+                    &self.root,
+                    *file_id,
+                    util::MINIMUM_PERMISSIONS,
+                    FileSystem::FILE_OPEN_REPARSE_POINT,
+                )?;
+                let stat = self.get_stat_by_handle(&handle)?;
+                (self.backing_from_handle(handle, *file_id), stat)
+            }
+            InodeIdentity::RelativePath { path, .. } => {
+                let stat: lx::Stat = self.lstat(path)?.into();
+                let backing = if self.supports_open_by_file_id {
+                    WindowsInodeBacking::FileId {
+                        file_id: stat.inode_nr as i64,
+                        cached: Arc::new(RwLock::new(None)),
+                        counter: Arc::clone(&self.open_inode_handles),
+                    }
+                } else {
+                    WindowsInodeBacking::Path(path.clone())
+                };
+                (backing, stat)
+            }
+            InodeIdentity::LinuxFileHandle { .. } => {
+                return Err(RestoreInodeError::UnsupportedIdentity);
+            }
+        };
+
+        if stat.inode_nr != identity.inode_nr() {
+            return Err(RestoreInodeError::IdentityMismatch {
+                expected_ino: identity.inode_nr(),
+                actual_ino: stat.inode_nr,
+            });
+        }
+        if stat.mode & lx::S_IFMT != identity.file_type() {
+            return Err(RestoreInodeError::FileTypeMismatch);
+        }
+
+        Ok((
+            LxInode {
+                backing,
+                inode_nr: stat.inode_nr,
+                file_type: stat.mode & lx::S_IFMT,
+            },
+            stat,
+        ))
     }
 
     pub fn supports_stable_file_id(&self) -> bool {
@@ -1239,6 +1416,935 @@ impl LxVolume {
             self.state.block_size,
         )
         .map(|x| x.into())
+    }
+}
+
+enum WindowsInodeBacking {
+    /// 64-bit NTFS/ReFS file ID with an optional evictable minimal-access
+    /// handle cache (`FILE_READ_ATTRIBUTES | READ_CONTROL`).
+    ///
+    /// On local NTFS volumes with POSIX unlink/rename semantics, caching the
+    /// minimal handle avoids per-op `NtCreateFile`/`NtClose` (~8× faster
+    /// `getattr`), while keeping `file_id` allows `rename` to evict cached
+    /// descendant handles on NTFS `STATUS_ACCESS_DENIED` and reopen lazily.
+    FileId {
+        file_id: i64,
+        cached: CachedInodeHandle,
+        counter: Arc<AtomicUsize>,
+    },
+    /// Fallback for non-stable-ID (FAT/exFAT) or sandboxed volumes that require
+    /// path-based ancestor validation.
+    Path(PathBuf),
+}
+
+impl Drop for WindowsInodeBacking {
+    fn drop(&mut self) {
+        if let Self::FileId {
+            cached, counter, ..
+        } = self
+        {
+            if cached.write().take().is_some() {
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+enum InodeHandle<'a> {
+    Cached(parking_lot::MappedRwLockReadGuard<'a, OwnedHandle>),
+    Owned(OwnedHandle),
+}
+
+impl InodeHandle<'_> {
+    fn as_handle(&self) -> &OwnedHandle {
+        match self {
+            Self::Cached(h) => h,
+            Self::Owned(h) => h,
+        }
+    }
+}
+
+pub struct LxInode {
+    backing: WindowsInodeBacking,
+    inode_nr: lx::ino_t,
+    file_type: lx::mode_t,
+}
+
+impl LxInode {
+    fn child_name_path(name: &lx::LxStr) -> lx::Result<PathBuf> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(lx::Error::EINVAL);
+        }
+        let mut path = PathBuf::new();
+        super::PathBufExt::push_lx(&mut path, name)?;
+        Ok(path)
+    }
+
+    fn open_handle_by_id(
+        volume: &LxVolume,
+        file_id: i64,
+        desired_access: W32Fs::FILE_ACCESS_RIGHTS,
+        create_options: FileSystem::NTCREATEFILE_CREATE_OPTIONS,
+    ) -> lx::Result<OwnedHandle> {
+        util::open_by_file_id(&volume.root, file_id, desired_access, create_options)
+    }
+
+    fn open_dir_handle_by_id(volume: &LxVolume, file_id: i64) -> lx::Result<OwnedHandle> {
+        Self::open_handle_by_id(
+            volume,
+            file_id,
+            util::MINIMUM_PERMISSIONS,
+            FileSystem::FILE_DIRECTORY_FILE | FileSystem::FILE_OPEN_REPARSE_POINT,
+        )
+    }
+
+    fn acquire_min_handle<'a>(&'a self, volume: &LxVolume) -> lx::Result<Option<InodeHandle<'a>>> {
+        match &self.backing {
+            WindowsInodeBacking::FileId {
+                file_id, cached, ..
+            } => {
+                if let Ok(guard) =
+                    parking_lot::RwLockReadGuard::try_map(cached.read(), Option::as_ref)
+                {
+                    return Ok(Some(InodeHandle::Cached(guard)));
+                }
+                let handle = Self::open_handle_by_id(
+                    volume,
+                    *file_id,
+                    util::MINIMUM_PERMISSIONS,
+                    FileSystem::FILE_OPEN_REPARSE_POINT,
+                )?;
+                Ok(Some(InodeHandle::Owned(handle)))
+            }
+            WindowsInodeBacking::Path(_) => Ok(None),
+        }
+    }
+
+    fn acquire_dir_handle<'a>(&'a self, volume: &LxVolume) -> lx::Result<Option<InodeHandle<'a>>> {
+        if !lx::s_isdir(self.file_type) {
+            return Err(lx::Error::ENOTDIR);
+        }
+        match &self.backing {
+            WindowsInodeBacking::FileId {
+                file_id, cached, ..
+            } => {
+                if let Ok(guard) =
+                    parking_lot::RwLockReadGuard::try_map(cached.read(), Option::as_ref)
+                {
+                    return Ok(Some(InodeHandle::Cached(guard)));
+                }
+                let handle = Self::open_dir_handle_by_id(volume, *file_id)?;
+                Ok(Some(InodeHandle::Owned(handle)))
+            }
+            WindowsInodeBacking::Path(_) => Ok(None),
+        }
+    }
+
+    fn open_with_access(
+        &self,
+        volume: &LxVolume,
+        desired_access: W32Fs::FILE_ACCESS_RIGHTS,
+        create_options: FileSystem::NTCREATEFILE_CREATE_OPTIONS,
+    ) -> lx::Result<Option<OwnedHandle>> {
+        match &self.backing {
+            WindowsInodeBacking::FileId {
+                file_id, cached, ..
+            } => {
+                if let Some(handle) = cached.read().as_ref() {
+                    let (reopened, _) = util::open_relative_file(
+                        Some(handle),
+                        "".as_ref(),
+                        desired_access,
+                        FileSystem::FILE_OPEN,
+                        util::OpenOptions {
+                            create_options: create_options | FileSystem::FILE_OPEN_REPARSE_POINT,
+                            ..Default::default()
+                        },
+                    )?;
+                    return Ok(Some(reopened));
+                }
+                Ok(Some(Self::open_handle_by_id(
+                    volume,
+                    *file_id,
+                    desired_access,
+                    create_options | FileSystem::FILE_OPEN_REPARSE_POINT,
+                )?))
+            }
+            WindowsInodeBacking::Path(_) => Ok(None),
+        }
+    }
+
+    fn inode_from_handle(volume: &LxVolume, handle: OwnedHandle) -> lx::Result<(Self, lx::Stat)> {
+        let stat = volume.get_stat_by_handle(&handle)?;
+        let backing = volume.backing_from_handle(handle, stat.inode_nr as i64);
+        Ok((
+            Self {
+                backing,
+                inode_nr: stat.inode_nr,
+                file_type: stat.mode & lx::S_IFMT,
+            },
+            stat,
+        ))
+    }
+
+    fn inode_from_borrowed_handle(
+        volume: &LxVolume,
+        handle: &OwnedHandle,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let stat = volume.get_stat_by_handle(handle)?;
+        let backing = if volume.supports_persistent_inode_handles {
+            if let Ok(min_handle) = util::reopen_file(handle, util::MINIMUM_PERMISSIONS) {
+                volume.backing_from_handle(min_handle, stat.inode_nr as i64)
+            } else {
+                WindowsInodeBacking::FileId {
+                    file_id: stat.inode_nr as i64,
+                    cached: Arc::new(RwLock::new(None)),
+                    counter: Arc::clone(&volume.open_inode_handles),
+                }
+            }
+        } else {
+            WindowsInodeBacking::FileId {
+                file_id: stat.inode_nr as i64,
+                cached: Arc::new(RwLock::new(None)),
+                counter: Arc::clone(&volume.open_inode_handles),
+            }
+        };
+        Ok((
+            Self {
+                backing,
+                inode_nr: stat.inode_nr,
+                file_type: stat.mode & lx::S_IFMT,
+            },
+            stat,
+        ))
+    }
+
+    fn create_child_at(
+        volume: &LxVolume,
+        parent: &OwnedHandle,
+        child: &Path,
+        desired_access: W32Fs::FILE_ACCESS_RIGHTS,
+        disposition: FileSystem::NTCREATEFILE_CREATE_DISPOSITION,
+        mut file_attributes: W32Fs::FILE_FLAGS_AND_ATTRIBUTES,
+        create_options: FileSystem::NTCREATEFILE_CREATE_OPTIONS,
+        options: Option<super::LxCreateOptions>,
+        device_id: lx::dev_t,
+    ) -> lx::Result<(OwnedHandle, usize)> {
+        let mut ea_buffer = [0u8; fs::LX_UTIL_FS_METADATA_EA_BUFFER_SIZE];
+        let mut ea = None;
+        if disposition != FileSystem::FILE_OPEN {
+            let mut options = options.ok_or(lx::Error::EINVAL)?;
+            if volume.state.options.metadata {
+                util::apply_attr_overrides(
+                    &volume.state,
+                    Some(&mut options.uid),
+                    Some(&mut options.gid),
+                    Some(&mut options.mode),
+                );
+                let parent_stat = volume.get_stat_by_handle(parent)?;
+                if parent_stat.mode & lx::S_ISGID != 0 {
+                    options.gid = parent_stat.gid;
+                    if lx::s_isdir(options.mode) {
+                        options.mode |= lx::S_ISGID;
+                    }
+                }
+                util::apply_attr_overrides(
+                    &volume.state,
+                    Some(&mut options.uid),
+                    Some(&mut options.gid),
+                    Some(&mut options.mode),
+                );
+                let len = fs::create_metadata_ea_buffer(
+                    options.uid,
+                    options.gid,
+                    options.mode,
+                    device_id,
+                    &mut ea_buffer,
+                )?;
+                ea = Some(&ea_buffer[..len]);
+            }
+            if lx::s_isreg(options.mode) && options.mode & 0o222 == 0 {
+                file_attributes |= W32Fs::FILE_ATTRIBUTE_READONLY;
+            }
+        }
+        util::open_relative_file(
+            Some(parent),
+            child,
+            desired_access,
+            disposition,
+            util::OpenOptions {
+                file_attributes,
+                create_options,
+                ea_buffer: ea,
+            },
+        )
+    }
+
+    pub fn lookup(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<(Self, lx::Stat)> {
+        let child = Self::child_name_path(name)?;
+        if let Some(dir) = self.acquire_dir_handle(volume)? {
+            let (handle, _) = util::open_relative_file(
+                Some(dir.as_handle()),
+                &child,
+                util::MINIMUM_PERMISSIONS,
+                FileSystem::FILE_OPEN,
+                util::OpenOptions {
+                    create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
+                    ..Default::default()
+                },
+            )?;
+            Self::inode_from_handle(volume, handle)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            let full = path.join(child);
+            let stat: lx::Stat = volume.lstat(&full)?.into();
+            Ok((
+                Self {
+                    backing: WindowsInodeBacking::Path(full),
+                    inode_nr: stat.inode_nr,
+                    file_type: stat.mode & lx::S_IFMT,
+                },
+                stat,
+            ))
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn open(&self, volume: &LxVolume, flags: i32) -> lx::Result<LxFile> {
+        let desired_access = util::open_flags_to_access_mask(flags);
+        let (_, create_options) = util::open_flags_to_attributes_options(flags);
+        if let Some(file) = self.open_with_access(volume, desired_access, create_options)? {
+            if lx::s_islnk(self.file_type) {
+                return Err(lx::Error::ELOOP);
+            }
+            let info = fs::query_stat_lx_information(&file, &volume.state.fs_context)?;
+            if util::is_symlink(info.FileAttributes, info.ReparseTag) {
+                return Err(lx::Error::ELOOP);
+            }
+            let is_app_exec_alias = (info.EndOfFile == 0 || flags & lx::O_TRUNC != 0)
+                && fs::is_app_exec_link(info.FileAttributes, info.ReparseTag);
+            if flags & lx::O_TRUNC != 0 {
+                fs::truncate(&file, 0)?;
+            }
+            Ok(LxFile {
+                handle: file,
+                state: Arc::clone(&volume.state),
+                enumerator: None,
+                access: desired_access,
+                kill_priv: AtomicBool::new(true),
+                is_app_exec_alias: Mutex::new(is_app_exec_alias),
+            })
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            volume.open(path, flags, None)
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn create(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        flags: i32,
+        mut options: super::LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat, LxFile)> {
+        let child = Self::child_name_path(name)?;
+        if let Some(dir) = self.acquire_dir_handle(volume)? {
+            if child.as_os_str().as_encoded_bytes().contains(&b':') {
+                return Err(lx::Error::EINVAL);
+            }
+            let flags = flags | lx::O_CREAT;
+            let desired_access = util::open_flags_to_access_mask(flags);
+            let (file_attributes, create_options) = util::open_flags_to_attributes_options(flags);
+            let disposition = util::open_flags_to_disposition(flags);
+            options.mode = lx::S_IFREG | (options.mode & 0o7777);
+
+            let (file, create_result) = Self::create_child_at(
+                volume,
+                dir.as_handle(),
+                &child,
+                desired_access,
+                disposition,
+                file_attributes,
+                create_options,
+                Some(options),
+                0,
+            )?;
+            let info = fs::query_stat_lx_information(&file, &volume.state.fs_context)?;
+            if util::is_symlink(info.FileAttributes, info.ReparseTag) {
+                return Err(lx::Error::ELOOP);
+            }
+            let is_app_exec_alias = (info.EndOfFile == 0 || flags & lx::O_TRUNC != 0)
+                && fs::is_app_exec_link(info.FileAttributes, info.ReparseTag);
+            if flags & lx::O_TRUNC != 0
+                && create_result != WindowsProgramming::FILE_CREATED as usize
+            {
+                fs::truncate(&file, 0)?;
+            }
+            let (inode, stat) = Self::inode_from_borrowed_handle(volume, &file)?;
+            Ok((
+                inode,
+                stat,
+                LxFile {
+                    handle: file,
+                    state: Arc::clone(&volume.state),
+                    enumerator: None,
+                    access: desired_access,
+                    kill_priv: AtomicBool::new(true),
+                    is_app_exec_alias: Mutex::new(is_app_exec_alias),
+                },
+            ))
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            let full = path.join(child);
+            let file = volume.open(&full, flags | lx::O_CREAT, Some(options))?;
+            let stat: lx::Stat = file.fstat()?.into();
+            Ok((
+                Self {
+                    backing: WindowsInodeBacking::Path(full),
+                    inode_nr: stat.inode_nr,
+                    file_type: stat.mode & lx::S_IFMT,
+                },
+                stat,
+                file,
+            ))
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn mkdir(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        mut options: super::LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let child = Self::child_name_path(name)?;
+        if let Some(dir) = self.acquire_dir_handle(volume)? {
+            options.mode = lx::S_IFDIR | (options.mode & 0o7777);
+            let desired_access = if volume.state.options.create_case_sensitive_dirs {
+                util::MINIMUM_PERMISSIONS | W32Fs::FILE_WRITE_ATTRIBUTES | W32Fs::DELETE
+            } else {
+                util::MINIMUM_PERMISSIONS
+            };
+            let (handle, _) = Self::create_child_at(
+                volume,
+                dir.as_handle(),
+                &child,
+                desired_access,
+                FileSystem::FILE_CREATE,
+                W32Fs::FILE_ATTRIBUTE_DIRECTORY,
+                FileSystem::FILE_DIRECTORY_FILE | FileSystem::FILE_OPEN_REPARSE_POINT,
+                Some(options),
+                0,
+            )?;
+            if volume.state.options.create_case_sensitive_dirs {
+                let delete_on_failure = pal::ScopeExit::new(|| {
+                    let _ = fs::delete_file(&volume.state.fs_context, &handle);
+                });
+                let info = FileSystem::FILE_CASE_SENSITIVE_INFORMATION {
+                    Flags: W32Ss::FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+                };
+                util::set_information_file(&handle, &info)?;
+                delete_on_failure.dismiss();
+            }
+            Self::inode_from_handle(volume, handle)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            let full = path.join(child);
+            let stat = volume.mkdir_stat(&full, options)?;
+            Ok((
+                Self {
+                    backing: WindowsInodeBacking::Path(full),
+                    inode_nr: stat.inode_nr,
+                    file_type: stat.mode & lx::S_IFMT,
+                },
+                stat,
+            ))
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn mknod(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: super::LxCreateOptions,
+        device_id: lx::dev_t,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let child = Self::child_name_path(name)?;
+        if let Some(dir) = self.acquire_dir_handle(volume)? {
+            let mode = options.mode;
+            if !lx::s_isreg(mode) && !volume.state.options.metadata {
+                return Err(lx::Error::EPERM);
+            }
+            let desired_access = if !lx::s_isreg(mode) {
+                util::MINIMUM_PERMISSIONS | W32Fs::FILE_WRITE_ATTRIBUTES | W32Fs::DELETE
+            } else {
+                util::MINIMUM_PERMISSIONS
+            };
+            let (handle, _) = Self::create_child_at(
+                volume,
+                dir.as_handle(),
+                &child,
+                desired_access,
+                FileSystem::FILE_CREATE,
+                Default::default(),
+                FileSystem::FILE_NON_DIRECTORY_FILE | FileSystem::FILE_OPEN_REPARSE_POINT,
+                Some(options),
+                device_id,
+            )?;
+            if !lx::s_isreg(mode) {
+                let delete_on_failure = pal::ScopeExit::new(|| {
+                    let _ = fs::delete_file(&volume.state.fs_context, &handle);
+                });
+                #[expect(non_snake_case)]
+                #[repr(C)]
+                #[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout, FromBytes)]
+                struct ReparseDataBuffer {
+                    ReparseTag: u32,
+                    ReparseDataLength: u16,
+                    Reserved: u16,
+                }
+                let reparse_buffer = ReparseDataBuffer {
+                    ReparseTag: util::file_mode_to_reparse_tag(mode),
+                    ReparseDataLength: 0,
+                    Reserved: 0,
+                };
+                util::set_reparse_point(&handle, reparse_buffer.as_bytes())?;
+                delete_on_failure.dismiss();
+            }
+            Self::inode_from_handle(volume, handle)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            let full = path.join(child);
+            let stat = volume.mknod_stat(&full, options, device_id)?;
+            Ok((
+                Self {
+                    backing: WindowsInodeBacking::Path(full),
+                    inode_nr: stat.inode_nr,
+                    file_type: stat.mode & lx::S_IFMT,
+                },
+                stat,
+            ))
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn symlink(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        target: &lx::LxStr,
+        mut options: super::LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let child = Self::child_name_path(name)?;
+        if let Some(dir) = self.acquire_dir_handle(volume)? {
+            if !volume
+                .state
+                .fs_context
+                .compatibility_flags
+                .supports_reparse_points()
+            {
+                return Err(lx::Error::EPERM);
+            }
+            options.mode = lx::S_IFLNK | 0o777;
+            let reparse_data = fs::create_link_reparse_buffer(target)?;
+            let (handle, _) = Self::create_child_at(
+                volume,
+                dir.as_handle(),
+                &child,
+                util::MINIMUM_PERMISSIONS | W32Fs::FILE_WRITE_ATTRIBUTES | W32Fs::DELETE,
+                FileSystem::FILE_CREATE,
+                Default::default(),
+                FileSystem::FILE_OPEN_REPARSE_POINT,
+                Some(options),
+                0,
+            )?;
+            let delete_on_failure = pal::ScopeExit::new(|| {
+                let _ = fs::delete_file(&volume.state.fs_context, &handle);
+            });
+            util::set_reparse_point(&handle, &reparse_data)?;
+            delete_on_failure.dismiss();
+            Self::inode_from_handle(volume, handle)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            let full = path.join(child);
+            let stat = volume.symlink_stat(&full, target, options)?;
+            Ok((
+                Self {
+                    backing: WindowsInodeBacking::Path(full),
+                    inode_nr: stat.inode_nr,
+                    file_type: stat.mode & lx::S_IFMT,
+                },
+                stat,
+            ))
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn link(&self, volume: &LxVolume, name: &lx::LxStr, target: &Self) -> lx::Result<lx::Stat> {
+        let child = Self::child_name_path(name)?;
+        if let (Some(dir_handle), Some(target_handle)) = (
+            self.acquire_dir_handle(volume)?,
+            target.open_with_access(
+                volume,
+                util::MINIMUM_PERMISSIONS | W32Fs::FILE_WRITE_ATTRIBUTES | W32Fs::SYNCHRONIZE,
+                Default::default(),
+            )?,
+        ) {
+            if !volume
+                .state
+                .fs_context
+                .compatibility_flags
+                .supports_hard_links()
+            {
+                return Err(lx::Error::EPERM);
+            }
+            util::create_link(&target_handle, dir_handle.as_handle(), &child)?;
+            volume.get_stat_by_handle(&target_handle)
+        } else if let (
+            WindowsInodeBacking::Path(dir_path),
+            WindowsInodeBacking::Path(target_path),
+        ) = (&self.backing, &target.backing)
+        {
+            volume.link_stat(target_path, &dir_path.join(child))
+        } else {
+            Err(lx::Error::EXDEV)
+        }
+    }
+
+    pub fn unlink(&self, volume: &LxVolume, name: &lx::LxStr, flags: i32) -> lx::Result<()> {
+        let child = Self::child_name_path(name)?;
+        if let Some(dir) = self.acquire_dir_handle(volume)? {
+            let mut create_options = FileSystem::FILE_OPEN_REPARSE_POINT;
+            if flags & lx::AT_REMOVEDIR != 0 {
+                create_options |= FileSystem::FILE_DIRECTORY_FILE;
+            }
+            let (handle, _) = util::open_relative_file(
+                Some(dir.as_handle()),
+                &child,
+                W32Fs::FILE_READ_ATTRIBUTES | W32Fs::DELETE,
+                FileSystem::FILE_OPEN,
+                util::OpenOptions {
+                    create_options,
+                    ..Default::default()
+                },
+            )?;
+            let info: FileSystem::FILE_BASIC_INFORMATION = util::query_information_file(&handle)?;
+            if flags & lx::AT_REMOVEDIR != 0 {
+                if info.FileAttributes & W32Fs::FILE_ATTRIBUTE_DIRECTORY.0 == 0
+                    || info.FileAttributes & W32Fs::FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                {
+                    return Err(lx::Error::ENOTDIR);
+                }
+            } else if info.FileAttributes & W32Fs::FILE_ATTRIBUTE_DIRECTORY.0 != 0
+                && info.FileAttributes & W32Fs::FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+            {
+                return Err(lx::Error::EISDIR);
+            }
+            volume.delete_file(&handle)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            volume.unlink(&path.join(child), flags)
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn rename(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        new_parent: &Self,
+        new_name: &lx::LxStr,
+        flags: u32,
+    ) -> lx::Result<()> {
+        let child = Self::child_name_path(name)?;
+        let new_child = Self::child_name_path(new_name)?;
+        if let (
+            WindowsInodeBacking::FileId {
+                file_id: dir_id, ..
+            },
+            WindowsInodeBacking::FileId {
+                file_id: new_dir_id,
+                ..
+            },
+        ) = (&self.backing, &new_parent.backing)
+        {
+            if !lx::s_isdir(self.file_type) || !lx::s_isdir(new_parent.file_type) {
+                return Err(lx::Error::ENOTDIR);
+            }
+            if flags != 0 {
+                return Err(lx::Error::EINVAL);
+            }
+            let try_rename = || -> lx::Result<()> {
+                let dir = self.acquire_dir_handle(volume)?.unwrap();
+                let new_dir = new_parent.acquire_dir_handle(volume)?.unwrap();
+                let (handle, _) = util::open_relative_file(
+                    Some(dir.as_handle()),
+                    &child,
+                    W32Fs::FILE_READ_ATTRIBUTES | W32Fs::DELETE | W32Fs::SYNCHRONIZE,
+                    FileSystem::FILE_OPEN,
+                    util::OpenOptions {
+                        create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
+                        ..Default::default()
+                    },
+                )?;
+                fs::rename(
+                    &handle,
+                    new_dir.as_handle(),
+                    &new_child,
+                    &volume.state.fs_context,
+                    fs::RenameFlags::default(),
+                )
+            };
+            match try_rename() {
+                Ok(()) => Ok(()),
+                Err(lx::Error::EACCES) if volume.supports_persistent_inode_handles => {
+                    // NTFS rejects directory renames with STATUS_ACCESS_DENIED
+                    // while any descendant handle is open (even with
+                    // FILE_RENAME_POSIX_SEMANTICS). Evict cached inode handles
+                    // and retry via FileId.
+                    volume.evict_cached_inode_handles();
+                    let dir = Self::open_dir_handle_by_id(volume, *dir_id)?;
+                    let new_dir = Self::open_dir_handle_by_id(volume, *new_dir_id)?;
+                    let (handle, _) = util::open_relative_file(
+                        Some(&dir),
+                        &child,
+                        W32Fs::FILE_READ_ATTRIBUTES | W32Fs::DELETE | W32Fs::SYNCHRONIZE,
+                        FileSystem::FILE_OPEN,
+                        util::OpenOptions {
+                            create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
+                            ..Default::default()
+                        },
+                    )?;
+                    fs::rename(
+                        &handle,
+                        &new_dir,
+                        &new_child,
+                        &volume.state.fs_context,
+                        fs::RenameFlags::default(),
+                    )
+                }
+                Err(err) => Err(err),
+            }
+        } else if let (
+            WindowsInodeBacking::Path(dir_path),
+            WindowsInodeBacking::Path(new_dir_path),
+        ) = (&self.backing, &new_parent.backing)
+        {
+            volume.rename(&dir_path.join(child), &new_dir_path.join(new_child), flags)
+        } else {
+            Err(lx::Error::EXDEV)
+        }
+    }
+
+    pub fn stat(&self, volume: &LxVolume) -> lx::Result<lx::Stat> {
+        self.statx(volume).map(Into::into)
+    }
+
+    pub fn statx(&self, volume: &LxVolume) -> lx::Result<lx::StatEx> {
+        if let Some(handle) = self.acquire_min_handle(volume)? {
+            let mut info = volume.state.get_attributes_by_handle(handle.as_handle())?;
+            util::file_info_to_stat(
+                &volume.state.fs_context,
+                &mut info,
+                &volume.state.options,
+                volume.state.block_size,
+            )
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            volume.lstat(path)
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn set_attr(&self, volume: &LxVolume, attr: SetAttributes) -> lx::Result<lx::Stat> {
+        let desired_access = util::permissions_for_set_attr(&attr, volume.state.options.metadata);
+        if let Some(handle) = self.open_with_access(volume, desired_access, Default::default())? {
+            util::set_attr(&handle, &volume.state, attr)?;
+            volume.get_stat_by_handle(&handle)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            volume.set_attr_stat(path, attr)
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn read_link(&self, volume: &LxVolume) -> lx::Result<lx::LxString> {
+        if let Some(handle) = self.acquire_min_handle(volume)? {
+            volume
+                .state
+                .read_reparse_link(handle.as_handle())?
+                .ok_or(lx::Error::EINVAL)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            volume.read_link(path)
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn stat_fs(&self, volume: &LxVolume) -> lx::Result<lx::StatFs> {
+        if let Some(handle) = self.acquire_min_handle(volume)? {
+            fs::get_lx_file_system_attributes(handle.as_handle(), 0)
+        } else if let WindowsInodeBacking::Path(path) = &self.backing {
+            volume.stat_fs(path)
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub fn get_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: Option<&mut [u8]>,
+    ) -> lx::Result<usize> {
+        if let WindowsInodeBacking::Path(path) = &self.backing {
+            return volume.get_xattr(path, name, value);
+        }
+        let name_str = name.to_str().ok_or(lx::Error::EINVAL)?;
+        if let Some(override_val) = volume.state.options.override_xattrs.get(name_str) {
+            return if let Some(buf) = value {
+                if buf.len() < override_val.len() {
+                    return Err(lx::Error::ERANGE);
+                }
+                buf[..override_val.len()].copy_from_slice(override_val);
+                Ok(override_val.len())
+            } else {
+                Ok(override_val.len())
+            };
+        }
+        if !volume.supports_xattr() {
+            return Err(lx::Error::ENOTSUP);
+        }
+        let system = name.as_bytes().starts_with(b"system.");
+        if system {
+            let handle = self.acquire_min_handle(volume)?.unwrap();
+            xattr::get_system(handle.as_handle(), name_str, value)
+        } else {
+            let handle = self
+                .open_with_access(volume, W32Fs::FILE_READ_EA, Default::default())?
+                .unwrap();
+            xattr::get(&handle, name_str, value)
+        }
+    }
+
+    pub fn set_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: &[u8],
+        flags: i32,
+    ) -> lx::Result<()> {
+        if let WindowsInodeBacking::Path(path) = &self.backing {
+            return volume.set_xattr(path, name, value, flags);
+        }
+        if !volume.state.options.override_xattrs.is_empty() {
+            return Ok(());
+        }
+        if !volume.supports_xattr() {
+            return Err(lx::Error::ENOTSUP);
+        }
+        let system = name.as_bytes().starts_with(b"system.");
+        let name = name.to_str().ok_or(lx::Error::EINVAL)?;
+        let access = if system {
+            W32Fs::FILE_WRITE_ATTRIBUTES
+        } else if flags != 0 {
+            W32Fs::FILE_WRITE_EA | W32Fs::FILE_READ_EA
+        } else {
+            W32Fs::FILE_WRITE_EA
+        };
+        let handle = self
+            .open_with_access(volume, access, Default::default())?
+            .unwrap();
+        if system {
+            xattr::set_system(&handle, name, value, flags)
+        } else {
+            xattr::set(&handle, name, value, flags)
+        }
+    }
+
+    pub fn list_xattr(&self, volume: &LxVolume, list: Option<&mut [u8]>) -> lx::Result<usize> {
+        if let WindowsInodeBacking::Path(path) = &self.backing {
+            return volume.list_xattr(path, list);
+        }
+        if !volume.supports_xattr() {
+            return Err(lx::Error::ENOTSUP);
+        }
+        let handle = self
+            .open_with_access(volume, W32Fs::FILE_READ_EA, Default::default())?
+            .unwrap();
+        xattr::list(&handle, list, 0)
+    }
+
+    pub fn remove_xattr(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<()> {
+        if let WindowsInodeBacking::Path(path) = &self.backing {
+            return volume.remove_xattr(path, name);
+        }
+        if !volume.state.options.override_xattrs.is_empty() {
+            return Ok(());
+        }
+        if !volume.supports_xattr() {
+            return Err(lx::Error::ENOTSUP);
+        }
+        let handle = self
+            .open_with_access(
+                volume,
+                W32Fs::FILE_READ_EA | W32Fs::FILE_WRITE_EA,
+                Default::default(),
+            )?
+            .unwrap();
+        xattr::remove(&handle, name.to_str().ok_or(lx::Error::EINVAL)?)
+    }
+
+    pub fn capture_identity(
+        &self,
+        volume: &LxVolume,
+    ) -> Result<InodeIdentity, CaptureIdentityError> {
+        match &self.backing {
+            WindowsInodeBacking::FileId { file_id, .. } => {
+                let handle = self
+                    .acquire_min_handle(volume)
+                    .map_err(|e| {
+                        if e == lx::Error::ENOENT {
+                            CaptureIdentityError::Unlinked
+                        } else {
+                            CaptureIdentityError::Io(e)
+                        }
+                    })?
+                    .unwrap();
+                let stat = volume.get_stat_by_handle(handle.as_handle())?;
+                if stat.link_count == 0 {
+                    return Err(CaptureIdentityError::Unlinked);
+                }
+                Ok(InodeIdentity::WindowsFileId {
+                    file_id: *file_id,
+                    inode_nr: self.inode_nr,
+                    file_type: self.file_type,
+                })
+            }
+            WindowsInodeBacking::Path(path) => {
+                let stat: lx::Stat = volume
+                    .lstat(path)
+                    .map_err(|e| {
+                        if e == lx::Error::ENOENT {
+                            CaptureIdentityError::Unlinked
+                        } else {
+                            CaptureIdentityError::Io(e)
+                        }
+                    })?
+                    .into();
+                if stat.inode_nr != self.inode_nr || stat.mode & lx::S_IFMT != self.file_type {
+                    return Err(CaptureIdentityError::Unlinked);
+                }
+                Ok(InodeIdentity::RelativePath {
+                    path: path.clone(),
+                    inode_nr: self.inode_nr,
+                    file_type: self.file_type,
+                })
+            }
+        }
     }
 }
 

@@ -578,6 +578,284 @@ impl LxVolume {
             inner: sys::LxVolume::new(root_path.as_ref(), options)?,
         })
     }
+
+    /// Returns a handle-backed [`LxInode`] for the root of this volume along
+    /// with its attributes.
+    pub fn root_inode(&self) -> lx::Result<(LxInode, lx::Stat)> {
+        let (inner, stat) = self.inner.root_inode()?;
+        Ok((LxInode { inner }, stat))
+    }
+
+    /// Reopens a host object previously captured via [`LxInode::capture_identity`],
+    /// verifying that its inode number and file type still match.
+    pub fn reopen_inode(
+        &self,
+        identity: &InodeIdentity,
+    ) -> Result<(LxInode, lx::Stat), RestoreInodeError> {
+        let (inner, stat) = self.inner.reopen_inode(identity)?;
+        Ok((LxInode { inner }, stat))
+    }
+}
+
+/// Durable identity of a host filesystem object captured for snapshot/restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InodeIdentity {
+    /// Linux `name_to_handle_at` / `open_by_handle_at` handle.
+    ///
+    /// Survives host and guest renames as well as hard-link unlinks; reopening
+    /// requires `CAP_DAC_READ_SEARCH`.
+    LinuxFileHandle {
+        /// Kernel file handle type returned by `name_to_handle_at`.
+        handle_type: i32,
+        /// Opaque file handle bytes.
+        bytes: Vec<u8>,
+        /// Host inode number verified on restore.
+        inode_nr: lx::ino_t,
+        /// File type bits (`mode & S_IFMT`) verified on restore.
+        file_type: lx::mode_t,
+    },
+    /// Windows NTFS/ReFS file ID reopened via `FILE_OPEN_BY_FILE_ID` relative
+    /// to the volume root. Survives renames and hard-link unlinks.
+    WindowsFileId {
+        /// 64-bit host file ID.
+        file_id: i64,
+        /// Host inode number verified on restore.
+        inode_nr: lx::ino_t,
+        /// File type bits (`mode & S_IFMT`) verified on restore.
+        file_type: lx::mode_t,
+    },
+    /// Portable fallback: volume-relative pathname resolved lazily at capture
+    /// time. Restore verifies `(inode_nr, file_type)` before accepting.
+    RelativePath {
+        /// Volume-relative path.
+        path: std::path::PathBuf,
+        /// Host inode number verified on restore.
+        inode_nr: lx::ino_t,
+        /// File type bits (`mode & S_IFMT`) verified on restore.
+        file_type: lx::mode_t,
+    },
+}
+
+impl InodeIdentity {
+    /// Returns the expected host inode number recorded in this identity.
+    pub fn inode_nr(&self) -> lx::ino_t {
+        match self {
+            Self::LinuxFileHandle { inode_nr, .. }
+            | Self::WindowsFileId { inode_nr, .. }
+            | Self::RelativePath { inode_nr, .. } => *inode_nr,
+        }
+    }
+
+    /// Returns the expected file type bits (`mode & S_IFMT`).
+    pub fn file_type(&self) -> lx::mode_t {
+        match self {
+            Self::LinuxFileHandle { file_type, .. }
+            | Self::WindowsFileId { file_type, .. }
+            | Self::RelativePath { file_type, .. } => *file_type,
+        }
+    }
+}
+
+/// Errors capturing an [`InodeIdentity`] for snapshot save.
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureIdentityError {
+    /// The host object has no surviving link (or its opened link was unlinked
+    /// without file-handle support).
+    #[error("inode has no surviving link on the host filesystem")]
+    Unlinked,
+    /// The resolved host path lies outside the volume root.
+    #[error("inode resolved outside volume root")]
+    OutsideVolume,
+    /// An underlying OS error occurred while capturing identity.
+    #[error("i/o error capturing inode identity")]
+    Io(#[from] lx::Error),
+}
+
+/// Errors reopening an [`LxInode`] from a saved [`InodeIdentity`].
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreInodeError {
+    /// The reopened host object's inode number did not match the saved value.
+    #[error("inode identity mismatch (expected ino {expected_ino}, got {actual_ino})")]
+    IdentityMismatch {
+        /// Expected host inode number.
+        expected_ino: lx::ino_t,
+        /// Observed host inode number.
+        actual_ino: lx::ino_t,
+    },
+    /// The reopened host object's file type did not match the saved value.
+    #[error("inode file type changed on host")]
+    FileTypeMismatch,
+    /// This identity variant is not supported on the current host platform or volume.
+    #[error("unsupported inode identity variant for this volume")]
+    UnsupportedIdentity,
+    /// An underlying OS error occurred while reopening the inode.
+    #[error("i/o error reopening inode")]
+    Io(#[from] lx::Error),
+}
+
+/// A handle- or ID-backed reference to a host filesystem object.
+///
+/// Unlike path-only lookups, `LxInode` stays bound to the underlying host
+/// object across hard-link unlinks and ancestor directory renames:
+/// - On **Linux**, uses exportable kernel file handles (`name_to_handle_at` /
+///   `open_by_handle_at`, mirroring `virtiofsd --inode-file-handles=prefer`)
+///   when available so zero FDs are held per cached inode; otherwise holds a
+///   bounded `O_PATH` file descriptor (mitigating CVE-2020-10717).
+/// - On **Windows**, uses NTFS `FILE_OPEN_BY_FILE_ID` relative to the volume
+///   root on non-sandboxed stable-ID volumes so zero handles are held per
+///   cached inode (avoiding handle exhaustion and delete-pending issues);
+///   falls back to volume-relative paths on sandboxed or non-stable-ID volumes.
+pub struct LxInode {
+    inner: sys::LxInode,
+}
+
+impl LxInode {
+    /// Looks up a direct child `name` of this directory inode.
+    pub fn lookup(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.lookup(&volume.inner, name)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Opens this inode as an [`LxFile`].
+    pub fn open(&self, volume: &LxVolume, flags: i32) -> lx::Result<LxFile> {
+        Ok(LxFile {
+            inner: self.inner.open(&volume.inner, flags)?,
+        })
+    }
+
+    /// Creates and opens a regular file child `name` under this directory inode.
+    pub fn create(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        flags: i32,
+        options: LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat, LxFile)> {
+        let (inner, stat, file) = self.inner.create(&volume.inner, name, flags, options)?;
+        Ok((Self { inner }, stat, LxFile { inner: file }))
+    }
+
+    /// Creates a subdirectory `name` under this directory inode.
+    pub fn mkdir(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.mkdir(&volume.inner, name, options)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Creates a special file `name` under this directory inode.
+    pub fn mknod(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        options: LxCreateOptions,
+        device_id: lx::dev_t,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.mknod(&volume.inner, name, options, device_id)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Creates a symbolic link `name` pointing to `target` under this directory inode.
+    pub fn symlink(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        target: &lx::LxStr,
+        options: LxCreateOptions,
+    ) -> lx::Result<(Self, lx::Stat)> {
+        let (inner, stat) = self.inner.symlink(&volume.inner, name, target, options)?;
+        Ok((Self { inner }, stat))
+    }
+
+    /// Creates a hard link `name` under this directory inode pointing to `target`.
+    pub fn link(&self, volume: &LxVolume, name: &lx::LxStr, target: &Self) -> lx::Result<lx::Stat> {
+        self.inner.link(&volume.inner, name, &target.inner)
+    }
+
+    /// Unlinks a child `name` under this directory inode.
+    pub fn unlink(&self, volume: &LxVolume, name: &lx::LxStr, flags: i32) -> lx::Result<()> {
+        self.inner.unlink(&volume.inner, name, flags)
+    }
+
+    /// Renames child `name` under this directory inode to `new_name` under `new_parent`.
+    pub fn rename(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        new_parent: &Self,
+        new_name: &lx::LxStr,
+        flags: u32,
+    ) -> lx::Result<()> {
+        self.inner
+            .rename(&volume.inner, name, &new_parent.inner, new_name, flags)
+    }
+
+    /// Retrieves attributes of this inode.
+    pub fn stat(&self, volume: &LxVolume) -> lx::Result<lx::Stat> {
+        self.inner.stat(&volume.inner)
+    }
+
+    /// Retrieves extended attributes (`statx`) of this inode.
+    pub fn statx(&self, volume: &LxVolume) -> lx::Result<lx::StatEx> {
+        self.inner.statx(&volume.inner)
+    }
+
+    /// Updates attributes of this inode and returns the new attributes.
+    pub fn set_attr(&self, volume: &LxVolume, attr: SetAttributes) -> lx::Result<lx::Stat> {
+        self.inner.set_attr(&volume.inner, attr)
+    }
+
+    /// Reads the target of this symbolic link inode.
+    pub fn read_link(&self, volume: &LxVolume) -> lx::Result<lx::LxString> {
+        self.inner.read_link(&volume.inner)
+    }
+
+    /// Retrieves filesystem statistics for this inode.
+    pub fn stat_fs(&self, volume: &LxVolume) -> lx::Result<lx::StatFs> {
+        self.inner.stat_fs(&volume.inner)
+    }
+
+    /// Gets an extended attribute on this inode.
+    pub fn get_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: Option<&mut [u8]>,
+    ) -> lx::Result<usize> {
+        self.inner.get_xattr(&volume.inner, name, value)
+    }
+
+    /// Sets an extended attribute on this inode.
+    pub fn set_xattr(
+        &self,
+        volume: &LxVolume,
+        name: &lx::LxStr,
+        value: &[u8],
+        flags: i32,
+    ) -> lx::Result<()> {
+        self.inner.set_xattr(&volume.inner, name, value, flags)
+    }
+
+    /// Lists extended attributes on this inode.
+    pub fn list_xattr(&self, volume: &LxVolume, list: Option<&mut [u8]>) -> lx::Result<usize> {
+        self.inner.list_xattr(&volume.inner, list)
+    }
+
+    /// Removes an extended attribute on this inode.
+    pub fn remove_xattr(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<()> {
+        self.inner.remove_xattr(&volume.inner, name)
+    }
+
+    /// Lazily captures a durable [`InodeIdentity`] for snapshot/restore.
+    pub fn capture_identity(
+        &self,
+        volume: &LxVolume,
+    ) -> Result<InodeIdentity, CaptureIdentityError> {
+        self.inner.capture_identity(&volume.inner)
+    }
 }
 
 /// A platform-independent abstraction that allows you to treat a file as if it has Unix semantics.

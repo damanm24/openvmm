@@ -251,8 +251,198 @@ impl<'a> Parent<'a> {
 }
 
 // Get the path to a file descriptor in /proc/self/fd.
-fn get_proc_fd_path(fd: &std::fs::File) -> PathBuf {
+pub fn get_proc_fd_path(fd: &std::fs::File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+const MAX_HANDLE_SZ: usize = 128;
+
+#[repr(C)]
+struct FileHandleBuf {
+    handle_bytes: u32,
+    handle_type: i32,
+    f_handle: [u8; MAX_HANDLE_SZ],
+}
+
+/// Calls `name_to_handle_at(fd, "", ..., AT_EMPTY_PATH)` to capture an
+/// exportable kernel file handle for `fd`.
+pub fn name_to_handle_at(fd: &std::fs::File) -> lx::Result<(i32, Vec<u8>)> {
+    let mut buf = FileHandleBuf {
+        handle_bytes: MAX_HANDLE_SZ as u32,
+        handle_type: 0,
+        f_handle: [0u8; MAX_HANDLE_SZ],
+    };
+    let mut mount_id: libc::c_int = 0;
+    let empty = c"";
+    // SAFETY: `buf`, `mount_id`, and `empty` are valid for the duration of the syscall.
+    unsafe {
+        check_lx_errno(libc::syscall(
+            libc::SYS_name_to_handle_at,
+            fd.as_raw_fd(),
+            empty.as_ptr(),
+            &mut buf,
+            &mut mount_id,
+            libc::AT_EMPTY_PATH,
+        ))?;
+    }
+    let len = (buf.handle_bytes as usize).min(MAX_HANDLE_SZ);
+    Ok((buf.handle_type, buf.f_handle[..len].to_vec()))
+}
+
+/// Reopens a kernel file handle via `open_by_handle_at` as an `O_PATH` fd.
+pub fn open_by_handle_at(
+    mount_fd: &std::fs::File,
+    handle_type: i32,
+    bytes: &[u8],
+) -> lx::Result<std::fs::File> {
+    if bytes.len() > MAX_HANDLE_SZ {
+        return Err(lx::Error::EINVAL);
+    }
+    let mut buf = FileHandleBuf {
+        handle_bytes: bytes.len() as u32,
+        handle_type,
+        f_handle: [0u8; MAX_HANDLE_SZ],
+    };
+    buf.f_handle[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: `buf` is valid for the duration of the syscall and the returned fd is owned.
+    unsafe {
+        let fd = check_lx_errno(libc::syscall(
+            libc::SYS_open_by_handle_at,
+            mount_fd.as_raw_fd(),
+            &buf,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ))? as libc::c_int;
+        Ok(std::fs::File::from_raw_fd(fd))
+    }
+}
+
+/// Computes a conservative per-volume cap on retained `O_PATH` inode fds from
+/// `RLIMIT_NOFILE`, leaving headroom for VMM sockets, eventfds, and open files
+/// (mitigating CVE-2020-10717 FD exhaustion).
+pub fn max_inode_fds_from_rlimit() -> usize {
+    const MAX_CAP: usize = 65_536;
+    const RESERVED_HEADROOM: usize = 256;
+    // SAFETY: `rlim` is a valid out-parameter for `getrlimit`.
+    let soft = unsafe {
+        let mut rlim: libc::rlimit = mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+            rlim.rlim_cur as usize
+        } else {
+            1024
+        }
+    };
+    let headroom = RESERVED_HEADROOM.min(soft / 4);
+    soft.saturating_sub(headroom).clamp(16, MAX_CAP)
+}
+
+/// Reopens an `O_PATH` file descriptor as a regular data/directory fd via
+/// `/proc/self/fd/<fd>`. Callers must reject symlinks (`ELOOP`) before calling.
+pub fn reopen_opath_no_symlink(fd: &std::fs::File, flags: i32) -> lx::Result<std::fs::File> {
+    let path = path_to_cstr(&get_proc_fd_path(fd))?;
+    let flags = (flags & !(libc::O_CREAT | libc::O_EXCL))
+        | libc::O_CLOEXEC
+        | libc::O_NOCTTY
+        | libc::O_NONBLOCK;
+    // SAFETY: `path` is a valid NUL-terminated string and the returned fd is owned.
+    unsafe {
+        let new_fd = check_lx_errno(libc::open(path.as_ptr(), flags))?;
+        Ok(std::fs::File::from_raw_fd(new_fd))
+    }
+}
+
+/// Reopens an `O_PATH` file descriptor as a regular data/directory fd via
+/// `/proc/self/fd/<fd>`. Rejects symlinks with `ELOOP` to match `O_NOFOLLOW`.
+pub fn reopen_opath(fd: &std::fs::File, flags: i32) -> lx::Result<std::fs::File> {
+    let stat = stat_at(fd, Path::new(""))?;
+    if lx::s_islnk(stat.mode.into()) {
+        return Err(lx::Error::ELOOP);
+    }
+    reopen_opath_no_symlink(fd, flags)
+}
+
+/// Applies `SetAttributes` to an `O_PATH` file descriptor without walking paths.
+pub fn set_attr_opath(fd: &std::fs::File, attr: &SetAttributes) -> lx::Result<()> {
+    let stat = stat_at(fd, Path::new(""))?;
+    let is_symlink = lx::s_islnk(stat.mode.into());
+    let mut need_ctime_update = !attr.ctime.is_omit();
+
+    if let Some(size) = attr.size {
+        if is_symlink {
+            return Err(lx::Error::ELOOP);
+        }
+        let file = reopen_opath(fd, libc::O_WRONLY)?;
+        // SAFETY: `file` is a valid writable fd.
+        unsafe {
+            check_lx_errno(libc::ftruncate(file.as_raw_fd(), size))?;
+        }
+        need_ctime_update = false;
+    }
+
+    if let Some(mode) = attr.mode {
+        if is_symlink {
+            return Err(lx::Error::ENOTSUP);
+        }
+        let proc_path = path_to_cstr(&get_proc_fd_path(fd))?;
+        // SAFETY: `proc_path` refers to the pinned non-symlink object.
+        unsafe {
+            check_lx_errno(libc::chmod(proc_path.as_ptr(), mode))?;
+        }
+        need_ctime_update = false;
+    }
+
+    if attr.uid.is_some() || attr.gid.is_some() {
+        let uid = attr.uid.unwrap_or(lx::UID_INVALID);
+        let gid = attr.gid.unwrap_or(lx::GID_INVALID);
+        let empty = c"";
+        // SAFETY: `fchownat` with `AT_EMPTY_PATH` works directly on `O_PATH` fds.
+        unsafe {
+            check_lx_errno(libc::fchownat(
+                fd.as_raw_fd(),
+                empty.as_ptr(),
+                uid,
+                gid,
+                libc::AT_EMPTY_PATH,
+            ))?;
+        }
+        need_ctime_update = false;
+    }
+
+    if !attr.atime.is_omit() || !attr.mtime.is_omit() {
+        if is_symlink {
+            return Err(lx::Error::ENOTSUP);
+        }
+        let times = [
+            set_time_to_timespec(&attr.atime),
+            set_time_to_timespec(&attr.mtime),
+        ];
+        let proc_path = path_to_cstr(&get_proc_fd_path(fd))?;
+        // SAFETY: `proc_path` refers to the pinned non-symlink object.
+        unsafe {
+            check_lx_errno(libc::utimensat(
+                libc::AT_FDCWD,
+                proc_path.as_ptr(),
+                times.as_ptr(),
+                0,
+            ))?;
+        }
+        need_ctime_update = false;
+    }
+
+    if need_ctime_update {
+        let empty = c"";
+        // SAFETY: `fchownat` with `AT_EMPTY_PATH` works directly on `O_PATH` fds.
+        unsafe {
+            check_lx_errno(libc::fchownat(
+                fd.as_raw_fd(),
+                empty.as_ptr(),
+                lx::UID_INVALID,
+                lx::GID_INVALID,
+                libc::AT_EMPTY_PATH,
+            ))?;
+        }
+    }
+
+    Ok(())
 }
 
 pub fn stat_at(fd: &std::fs::File, path: &Path) -> lx::Result<lx::StatEx> {
