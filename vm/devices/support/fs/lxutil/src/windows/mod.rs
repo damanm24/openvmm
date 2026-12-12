@@ -14,10 +14,7 @@ mod symlink;
 mod util;
 mod xattr;
 
-use super::CaptureIdentityError;
-use super::InodeIdentity;
 use super::PathExt;
-use super::RestoreInodeError;
 use super::SetAttributes;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -272,63 +269,6 @@ impl LxVolume {
         Ok((
             LxInode {
                 backing,
-                inode_nr: stat.inode_nr,
-                file_type: stat.mode & lx::S_IFMT,
-            },
-            stat,
-        ))
-    }
-
-    pub fn reopen_inode(
-        &self,
-        identity: &InodeIdentity,
-    ) -> Result<(LxInode, lx::Stat), RestoreInodeError> {
-        let (backing, stat) = match identity {
-            InodeIdentity::WindowsFileId { file_id, .. } => {
-                if !self.supports_open_by_file_id {
-                    return Err(RestoreInodeError::UnsupportedIdentity);
-                }
-                let handle = util::open_by_file_id(
-                    &self.root,
-                    *file_id,
-                    util::MINIMUM_PERMISSIONS,
-                    FileSystem::FILE_OPEN_REPARSE_POINT,
-                )?;
-                let stat = self.get_stat_by_handle(&handle)?;
-                (self.backing_from_handle(handle, *file_id), stat)
-            }
-            InodeIdentity::RelativePath { path, .. } => {
-                let stat: lx::Stat = self.lstat(path)?.into();
-                let backing = if self.supports_open_by_file_id {
-                    WindowsInodeBacking::FileId {
-                        file_id: stat.inode_nr as i64,
-                        cached: Arc::new(RwLock::new(None)),
-                        counter: Arc::clone(&self.open_inode_handles),
-                    }
-                } else {
-                    WindowsInodeBacking::Path(path.clone())
-                };
-                (backing, stat)
-            }
-            InodeIdentity::LinuxFileHandle { .. } => {
-                return Err(RestoreInodeError::UnsupportedIdentity);
-            }
-        };
-
-        if stat.inode_nr != identity.inode_nr() {
-            return Err(RestoreInodeError::IdentityMismatch {
-                expected_ino: identity.inode_nr(),
-                actual_ino: stat.inode_nr,
-            });
-        }
-        if stat.mode & lx::S_IFMT != identity.file_type() {
-            return Err(RestoreInodeError::FileTypeMismatch);
-        }
-
-        Ok((
-            LxInode {
-                backing,
-                inode_nr: stat.inode_nr,
                 file_type: stat.mode & lx::S_IFMT,
             },
             stat,
@@ -1466,7 +1406,6 @@ impl InodeHandle<'_> {
 
 pub struct LxInode {
     backing: WindowsInodeBacking,
-    inode_nr: lx::ino_t,
     file_type: lx::mode_t,
 }
 
@@ -1581,7 +1520,6 @@ impl LxInode {
         Ok((
             Self {
                 backing,
-                inode_nr: stat.inode_nr,
                 file_type: stat.mode & lx::S_IFMT,
             },
             stat,
@@ -1613,7 +1551,6 @@ impl LxInode {
         Ok((
             Self {
                 backing,
-                inode_nr: stat.inode_nr,
                 file_type: stat.mode & lx::S_IFMT,
             },
             stat,
@@ -1701,7 +1638,6 @@ impl LxInode {
             Ok((
                 Self {
                     backing: WindowsInodeBacking::Path(full),
-                    inode_nr: stat.inode_nr,
                     file_type: stat.mode & lx::S_IFMT,
                 },
                 stat,
@@ -1802,7 +1738,6 @@ impl LxInode {
             Ok((
                 Self {
                     backing: WindowsInodeBacking::Path(full),
-                    inode_nr: stat.inode_nr,
                     file_type: stat.mode & lx::S_IFMT,
                 },
                 stat,
@@ -1855,7 +1790,6 @@ impl LxInode {
             Ok((
                 Self {
                     backing: WindowsInodeBacking::Path(full),
-                    inode_nr: stat.inode_nr,
                     file_type: stat.mode & lx::S_IFMT,
                 },
                 stat,
@@ -1921,7 +1855,6 @@ impl LxInode {
             Ok((
                 Self {
                     backing: WindowsInodeBacking::Path(full),
-                    inode_nr: stat.inode_nr,
                     file_type: stat.mode & lx::S_IFMT,
                 },
                 stat,
@@ -1973,7 +1906,6 @@ impl LxInode {
             Ok((
                 Self {
                     backing: WindowsInodeBacking::Path(full),
-                    inode_nr: stat.inode_nr,
                     file_type: stat.mode & lx::S_IFMT,
                 },
                 stat,
@@ -2296,55 +2228,6 @@ impl LxInode {
             )?
             .unwrap();
         xattr::remove(&handle, name.to_str().ok_or(lx::Error::EINVAL)?)
-    }
-
-    pub fn capture_identity(
-        &self,
-        volume: &LxVolume,
-    ) -> Result<InodeIdentity, CaptureIdentityError> {
-        match &self.backing {
-            WindowsInodeBacking::FileId { file_id, .. } => {
-                let handle = self
-                    .acquire_min_handle(volume)
-                    .map_err(|e| {
-                        if e == lx::Error::ENOENT {
-                            CaptureIdentityError::Unlinked
-                        } else {
-                            CaptureIdentityError::Io(e)
-                        }
-                    })?
-                    .unwrap();
-                let stat = volume.get_stat_by_handle(handle.as_handle())?;
-                if stat.link_count == 0 {
-                    return Err(CaptureIdentityError::Unlinked);
-                }
-                Ok(InodeIdentity::WindowsFileId {
-                    file_id: *file_id,
-                    inode_nr: self.inode_nr,
-                    file_type: self.file_type,
-                })
-            }
-            WindowsInodeBacking::Path(path) => {
-                let stat: lx::Stat = volume
-                    .lstat(path)
-                    .map_err(|e| {
-                        if e == lx::Error::ENOENT {
-                            CaptureIdentityError::Unlinked
-                        } else {
-                            CaptureIdentityError::Io(e)
-                        }
-                    })?
-                    .into();
-                if stat.inode_nr != self.inode_nr || stat.mode & lx::S_IFMT != self.file_type {
-                    return Err(CaptureIdentityError::Unlinked);
-                }
-                Ok(InodeIdentity::RelativePath {
-                    path: path.clone(),
-                    inode_nr: self.inode_nr,
-                    file_type: self.file_type,
-                })
-            }
-        }
     }
 }
 

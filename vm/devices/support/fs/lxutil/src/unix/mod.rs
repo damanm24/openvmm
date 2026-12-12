@@ -8,15 +8,11 @@
 pub(crate) mod path;
 mod util;
 
-use crate::CaptureIdentityError;
-use crate::InodeIdentity;
-use crate::RestoreInodeError;
 use crate::SetAttributes;
 use lx::StatEx;
 use std::ffi;
 use std::os::unix::prelude::*;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -25,7 +21,6 @@ use std::sync::atomic::Ordering;
 // See crate::LxVolume for more detailed comments.
 pub struct LxVolume {
     root: std::fs::File,
-    root_path: PathBuf,
     /// True when both `name_to_handle_at` and `open_by_handle_at` succeed on
     /// this volume (requires `CAP_DAC_READ_SEARCH` + exportable filesystem).
     /// Mirrors `virtiofsd --inode-file-handles=prefer`.
@@ -59,15 +54,12 @@ impl LxVolume {
         util::openat(&root, Path::new(""), libc::O_PATH | libc::O_DIRECTORY, None)
             .map_err(super::VolumeError::ConstrainedOpen)?;
 
-        let canonical_root = std::fs::read_link(util::get_proc_fd_path(&root))
-            .unwrap_or_else(|_| root_path.to_path_buf());
         let supports_file_handles = util::name_to_handle_at(&root)
             .and_then(|(htype, bytes)| util::open_by_handle_at(&root, htype, &bytes))
             .is_ok();
 
         Ok(Self {
             root,
-            root_path: canonical_root,
             supports_file_handles,
             open_inode_fds: Arc::new(AtomicUsize::new(0)),
             max_inode_fds: util::max_inode_fds_from_rlimit(),
@@ -85,7 +77,6 @@ impl LxVolume {
 
     fn inode_from_opath(&self, fd: std::fs::File) -> lx::Result<(LxInode, lx::Stat)> {
         let stat: lx::Stat = util::stat_at(&fd, Path::new(""))?.into();
-        let inode_nr = stat.inode_nr;
         let file_type = stat.mode & lx::S_IFMT;
         if self.supports_file_handles {
             if let Ok((handle_type, bytes)) = util::name_to_handle_at(&fd) {
@@ -94,7 +85,6 @@ impl LxVolume {
                 return Ok((
                     LxInode {
                         backing: UnixInodeBacking::FileHandle { handle_type, bytes },
-                        inode_nr,
                         file_type,
                     },
                     stat,
@@ -108,7 +98,6 @@ impl LxVolume {
                     fd,
                     counter: Arc::clone(&self.open_inode_fds),
                 },
-                inode_nr,
                 file_type,
             },
             stat,
@@ -123,34 +112,6 @@ impl LxVolume {
             None,
         )?;
         self.inode_from_opath(fd)
-    }
-
-    pub fn reopen_inode(
-        &self,
-        identity: &InodeIdentity,
-    ) -> Result<(LxInode, lx::Stat), RestoreInodeError> {
-        let fd = match identity {
-            InodeIdentity::LinuxFileHandle {
-                handle_type, bytes, ..
-            } => util::open_by_handle_at(&self.root, *handle_type, bytes)?,
-            InodeIdentity::RelativePath { path, .. } => {
-                util::openat(&self.root, path, libc::O_PATH, None)?
-            }
-            InodeIdentity::WindowsFileId { .. } => {
-                return Err(RestoreInodeError::UnsupportedIdentity);
-            }
-        };
-        let stat: lx::Stat = util::stat_at(&fd, Path::new(""))?.into();
-        if stat.inode_nr != identity.inode_nr() {
-            return Err(RestoreInodeError::IdentityMismatch {
-                expected_ino: identity.inode_nr(),
-                actual_ino: stat.inode_nr,
-            });
-        }
-        if stat.mode & lx::S_IFMT != identity.file_type() {
-            return Err(RestoreInodeError::FileTypeMismatch);
-        }
-        Ok(self.inode_from_opath(fd)?)
     }
 
     pub fn supports_stable_file_id(&self) -> bool {
@@ -538,7 +499,6 @@ impl InodeFd<'_> {
 
 pub struct LxInode {
     backing: UnixInodeBacking,
-    inode_nr: lx::ino_t,
     file_type: lx::mode_t,
 }
 
@@ -865,59 +825,6 @@ impl LxInode {
             util::check_lx_errno(libc::removexattr(path.as_ptr(), name.as_ptr()))?;
         }
         Ok(())
-    }
-
-    pub fn capture_identity(
-        &self,
-        volume: &LxVolume,
-    ) -> Result<InodeIdentity, CaptureIdentityError> {
-        if let UnixInodeBacking::FileHandle { handle_type, bytes } = &self.backing {
-            // Verify the object still has a surviving link on disk.
-            let fd = self.acquire_fd(volume)?;
-            let stat = util::stat_at(fd.as_file(), Path::new(""))?;
-            if stat.link_count == 0 {
-                return Err(CaptureIdentityError::Unlinked);
-            }
-            return Ok(InodeIdentity::LinuxFileHandle {
-                handle_type: *handle_type,
-                bytes: bytes.clone(),
-                inode_nr: self.inode_nr,
-                file_type: self.file_type,
-            });
-        }
-
-        let fd = self.acquire_fd(volume)?;
-        let stat = util::stat_at(fd.as_file(), Path::new(""))?;
-        if stat.link_count == 0 {
-            return Err(CaptureIdentityError::Unlinked);
-        }
-
-        // Prefer kernel file handles when supported for restore.
-        if volume.supports_file_handles {
-            if let Ok((handle_type, bytes)) = util::name_to_handle_at(fd.as_file()) {
-                return Ok(InodeIdentity::LinuxFileHandle {
-                    handle_type,
-                    bytes,
-                    inode_nr: self.inode_nr,
-                    file_type: self.file_type,
-                });
-            }
-        }
-
-        // Unprivileged fallback: resolve current path from `/proc/self/fd/<fd>`.
-        let link = std::fs::read_link(util::get_proc_fd_path(fd.as_file()))
-            .map_err(|e| CaptureIdentityError::Io(lx::Error::from(e)))?;
-        if link.as_os_str().as_bytes().ends_with(b" (deleted)") {
-            return Err(CaptureIdentityError::Unlinked);
-        }
-        let rel = link
-            .strip_prefix(&volume.root_path)
-            .map_err(|_| CaptureIdentityError::OutsideVolume)?;
-        Ok(InodeIdentity::RelativePath {
-            path: rel.to_path_buf(),
-            inode_nr: self.inode_nr,
-            file_type: self.file_type,
-        })
     }
 }
 

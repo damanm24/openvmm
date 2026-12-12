@@ -585,112 +585,6 @@ impl LxVolume {
         let (inner, stat) = self.inner.root_inode()?;
         Ok((LxInode { inner }, stat))
     }
-
-    /// Reopens a host object previously captured via [`LxInode::capture_identity`],
-    /// verifying that its inode number and file type still match.
-    pub fn reopen_inode(
-        &self,
-        identity: &InodeIdentity,
-    ) -> Result<(LxInode, lx::Stat), RestoreInodeError> {
-        let (inner, stat) = self.inner.reopen_inode(identity)?;
-        Ok((LxInode { inner }, stat))
-    }
-}
-
-/// Durable identity of a host filesystem object captured for snapshot/restore.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InodeIdentity {
-    /// Linux `name_to_handle_at` / `open_by_handle_at` handle.
-    ///
-    /// Survives host and guest renames as well as hard-link unlinks; reopening
-    /// requires `CAP_DAC_READ_SEARCH`.
-    LinuxFileHandle {
-        /// Kernel file handle type returned by `name_to_handle_at`.
-        handle_type: i32,
-        /// Opaque file handle bytes.
-        bytes: Vec<u8>,
-        /// Host inode number verified on restore.
-        inode_nr: lx::ino_t,
-        /// File type bits (`mode & S_IFMT`) verified on restore.
-        file_type: lx::mode_t,
-    },
-    /// Windows NTFS/ReFS file ID reopened via `FILE_OPEN_BY_FILE_ID` relative
-    /// to the volume root. Survives renames and hard-link unlinks.
-    WindowsFileId {
-        /// 64-bit host file ID.
-        file_id: i64,
-        /// Host inode number verified on restore.
-        inode_nr: lx::ino_t,
-        /// File type bits (`mode & S_IFMT`) verified on restore.
-        file_type: lx::mode_t,
-    },
-    /// Portable fallback: volume-relative pathname resolved lazily at capture
-    /// time. Restore verifies `(inode_nr, file_type)` before accepting.
-    RelativePath {
-        /// Volume-relative path.
-        path: std::path::PathBuf,
-        /// Host inode number verified on restore.
-        inode_nr: lx::ino_t,
-        /// File type bits (`mode & S_IFMT`) verified on restore.
-        file_type: lx::mode_t,
-    },
-}
-
-impl InodeIdentity {
-    /// Returns the expected host inode number recorded in this identity.
-    pub fn inode_nr(&self) -> lx::ino_t {
-        match self {
-            Self::LinuxFileHandle { inode_nr, .. }
-            | Self::WindowsFileId { inode_nr, .. }
-            | Self::RelativePath { inode_nr, .. } => *inode_nr,
-        }
-    }
-
-    /// Returns the expected file type bits (`mode & S_IFMT`).
-    pub fn file_type(&self) -> lx::mode_t {
-        match self {
-            Self::LinuxFileHandle { file_type, .. }
-            | Self::WindowsFileId { file_type, .. }
-            | Self::RelativePath { file_type, .. } => *file_type,
-        }
-    }
-}
-
-/// Errors capturing an [`InodeIdentity`] for snapshot save.
-#[derive(Debug, thiserror::Error)]
-pub enum CaptureIdentityError {
-    /// The host object has no surviving link (or its opened link was unlinked
-    /// without file-handle support).
-    #[error("inode has no surviving link on the host filesystem")]
-    Unlinked,
-    /// The resolved host path lies outside the volume root.
-    #[error("inode resolved outside volume root")]
-    OutsideVolume,
-    /// An underlying OS error occurred while capturing identity.
-    #[error("i/o error capturing inode identity")]
-    Io(#[from] lx::Error),
-}
-
-/// Errors reopening an [`LxInode`] from a saved [`InodeIdentity`].
-#[derive(Debug, thiserror::Error)]
-pub enum RestoreInodeError {
-    /// The reopened host object's inode number did not match the saved value.
-    #[error("inode identity mismatch (expected ino {expected_ino}, got {actual_ino})")]
-    IdentityMismatch {
-        /// Expected host inode number.
-        expected_ino: lx::ino_t,
-        /// Observed host inode number.
-        actual_ino: lx::ino_t,
-    },
-    /// The reopened host object's file type did not match the saved value.
-    #[error("inode file type changed on host")]
-    FileTypeMismatch,
-    /// This identity variant is not supported on the current host platform or volume.
-    #[error("unsupported inode identity variant for this volume")]
-    UnsupportedIdentity,
-    /// An underlying OS error occurred while reopening the inode.
-    #[error("i/o error reopening inode")]
-    Io(#[from] lx::Error),
 }
 
 /// A handle- or ID-backed reference to a host filesystem object.
@@ -847,14 +741,6 @@ impl LxInode {
     /// Removes an extended attribute on this inode.
     pub fn remove_xattr(&self, volume: &LxVolume, name: &lx::LxStr) -> lx::Result<()> {
         self.inner.remove_xattr(&volume.inner, name)
-    }
-
-    /// Lazily captures a durable [`InodeIdentity`] for snapshot/restore.
-    pub fn capture_identity(
-        &self,
-        volume: &LxVolume,
-    ) -> Result<InodeIdentity, CaptureIdentityError> {
-        self.inner.capture_identity(&volume.inner)
     }
 }
 

@@ -6,13 +6,10 @@ use crate::util;
 use fuse::protocol::*;
 use lx::LxStr;
 use lx::LxString;
-use lxutil::CaptureIdentityError;
-use lxutil::InodeIdentity;
 use lxutil::LxCreateOptions;
 use lxutil::LxInode;
 use lxutil::LxVolume;
 use lxutil::PathBufExt;
-use lxutil::RestoreInodeError;
 use parking_lot::RwLock;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -153,32 +150,6 @@ impl VirtioFsInode {
         }
     }
 
-    /// Restores an inode from a saved [`InodeIdentity`] and lookup count.
-    pub fn restore(
-        volume: Arc<VirtioFsVolume>,
-        identity: &InodeIdentity,
-        lookup_count: u64,
-    ) -> Result<(Self, lx::Stat), RestoreInodeError> {
-        let (handle, stat) = volume.reopen_inode(identity)?;
-        let path = match identity {
-            InodeIdentity::RelativePath { path, .. } => path.clone(),
-            _ => PathBuf::new(),
-        };
-        let inode = Self::from_handle(volume, handle, path, &stat);
-        inode.lookup_count.store(lookup_count, Ordering::Release);
-        Ok((inode, stat))
-    }
-
-    /// Returns the current FUSE lookup reference count.
-    pub fn lookup_count(&self) -> u64 {
-        self.lookup_count.load(Ordering::Acquire)
-    }
-
-    /// Lazily captures a durable [`InodeIdentity`] for snapshot/restore.
-    pub fn capture_identity(&self) -> Result<InodeIdentity, CaptureIdentityError> {
-        self.handle.capture_identity(&self.volume)
-    }
-
     /// Return the files inode number as reported by the underlying file system.
     ///
     /// N.B. This may be different from its FUSE node ID.
@@ -315,7 +286,7 @@ impl VirtioFsInode {
     /// Opens the inode, creating a file object.
     pub fn open(self: Arc<VirtioFsInode>, options: i32) -> lx::Result<VirtioFsFile> {
         let file = self.handle.open(&self.volume, options)?;
-        Ok(VirtioFsFile::new(file, self, options))
+        Ok(VirtioFsFile::new(file, self))
     }
 
     /// Creates a new file as a child of this inode, and opens it.

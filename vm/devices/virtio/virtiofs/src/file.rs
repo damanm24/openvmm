@@ -16,34 +16,20 @@ use std::sync::Arc;
 pub struct VirtioFsFile {
     file: RwLock<LxFile>,
     inode: Arc<VirtioFsInode>,
-    /// Open flags (excluding creation/truncation bits) recorded so snapshot
-    /// restore can reopen the handle with matching access semantics.
-    open_flags: i32,
 }
 
 impl VirtioFsFile {
     /// Create a new file.
-    pub fn new(file: LxFile, inode: Arc<VirtioFsInode>, open_flags: i32) -> Self {
+    pub fn new(file: LxFile, inode: Arc<VirtioFsInode>) -> Self {
         Self {
             file: RwLock::new(file),
             inode,
-            open_flags: open_flags & !(lx::O_CREAT | lx::O_EXCL | lx::O_TRUNC),
         }
     }
 
     /// The inode backing this open file.
     pub fn inode(&self) -> &VirtioFsInode {
         &self.inode
-    }
-
-    /// The shared inode handle backing this open file.
-    pub(crate) fn inode_arc(&self) -> &Arc<VirtioFsInode> {
-        &self.inode
-    }
-
-    /// The open flags used to reopen this file during snapshot restore.
-    pub(crate) fn open_flags(&self) -> i32 {
-        self.open_flags
     }
 
     /// Gets the attributes of the open file.
