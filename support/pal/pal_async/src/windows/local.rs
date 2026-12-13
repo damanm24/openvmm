@@ -454,6 +454,14 @@ pub struct OverlappedIo {
     id: FileId,
 }
 
+impl super::ioring::IoRingDriver for LocalDriver {
+    type Submitter = super::ioring::NoIoRing;
+
+    fn io_ring_submitter(&self) -> Option<&Self::Submitter> {
+        None
+    }
+}
+
 impl OverlappedIoDriver for LocalDriver {
     type OverlappedIo = OverlappedIo;
 

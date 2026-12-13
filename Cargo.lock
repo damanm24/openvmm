@@ -1703,6 +1703,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk_ioring"
+version = "0.0.0"
+dependencies = [
+ "disk_backend",
+ "disk_file",
+ "futures",
+ "guestmem",
+ "inspect",
+ "pal_async",
+ "scsi_buffers",
+ "storage_tests",
+ "tempfile",
+ "windows-sys 0.61.0",
+]
+
+[[package]]
 name = "disk_layered"
 version = "0.0.0"
 dependencies = [
@@ -1818,6 +1834,7 @@ dependencies = [
  "blocking",
  "disk_backend",
  "disk_file",
+ "disk_ioring",
  "disk_vhd1",
  "futures",
  "guestmem",

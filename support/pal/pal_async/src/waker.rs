@@ -11,6 +11,11 @@ use std::task::Waker;
 pub struct WakerList(Vec<Waker>);
 
 impl WakerList {
+    /// Returns whether the list is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Wakes all the wakers.
     pub fn wake(&mut self) {
         for waker in self.0.drain(..) {

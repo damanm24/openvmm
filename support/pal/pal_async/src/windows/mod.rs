@@ -8,6 +8,7 @@
 #![expect(unsafe_code)]
 
 pub mod iocp;
+pub mod ioring;
 pub mod local;
 pub mod overlapped;
 pub mod pipe;

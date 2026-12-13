@@ -60,7 +60,7 @@ pub struct FileDisk {
     aligned_buffers: bool,
 }
 
-#[derive(Debug, Inspect)]
+#[derive(Debug, Clone, Copy, Inspect)]
 pub struct Metadata {
     pub disk_size: u64,
     pub sector_size: u32,

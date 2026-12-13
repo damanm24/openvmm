@@ -1,0 +1,25 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "disk_ioring"
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+disk_backend.workspace = true
+disk_file.workspace = true
+guestmem.workspace = true
+inspect = { workspace = true, features = ["filepath"] }
+pal_async.workspace = true
+scsi_buffers.workspace = true
+
+futures.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+storage_tests.workspace = true
+tempfile.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

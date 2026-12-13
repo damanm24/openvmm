@@ -5,6 +5,10 @@
 
 #![expect(clippy::undocumented_unsafe_blocks)]
 
+use super::ioring::IOCP_IORING_STATE;
+use super::ioring::IoRingDriver;
+use super::ioring::IocpIoRing;
+use super::ioring::IocpIoRingThreadState;
 use super::overlapped::IoOverlapped;
 use super::overlapped::OverlappedIoDriver;
 use super::socket::AfdHandle;
@@ -64,6 +68,7 @@ pub struct IocpBackend {
     port: IoCompletionPort,
     // TODO: switch to std::sync::OnceLock once `get_or_try_init` is stable
     afd_file: OnceCell<File>,
+    io_ring: OnceCell<Option<IocpIoRing>>,
     state: Mutex<IocpState>,
 }
 
@@ -72,6 +77,7 @@ impl Default for IocpBackend {
         Self {
             port: IoCompletionPort::new(),
             afd_file: OnceCell::new(),
+            io_ring: OnceCell::new(),
             state: Mutex::new(IocpState {
                 state: PoolState::Running,
                 timers: TimerQueue::default(),
@@ -153,6 +159,7 @@ const KEY_WAKEUP: usize = 0;
 const KEY_WAIT_COMPLETE: usize = 1;
 const KEY_AFD: usize = 2;
 const KEY_FILE: usize = 3;
+const KEY_IORING: usize = 4;
 
 impl IoBackend for IocpBackend {
     fn name() -> &'static str {
@@ -165,66 +172,114 @@ impl IoBackend for IocpBackend {
         let mut wakers = WakerList::default();
         let mut fut = pin!(fut);
 
-        let mut state = self.state.lock();
-        loop {
-            state.state.reset();
+        // Set up thread-local state for lock-free on-thread IoRing access.
+        let ioring_thread_state = IocpIoRingThreadState::new(std::ptr::null());
 
-            // Wake timers.
-            state.timers.wake_expired(&mut wakers);
-            // Drop the lock before calling wakers.
-            drop(state);
-            wakers.wake();
+        IOCP_IORING_STATE.with(|cell| {
+            cell.lend(&ioring_thread_state, || {
+                let mut state = self.state.lock();
+                loop {
+                    state.state.reset();
 
-            match fut.poll_unpin(&mut cx) {
-                Poll::Ready(r) => break r,
-                Poll::Pending => {}
-            }
+                    // Wake timers.
+                    state.timers.wake_expired(&mut wakers);
+                    // Drop the lock before calling wakers.
+                    drop(state);
 
-            state = self.state.lock();
+                    // Drain IoRing completions before polling and update the
+                    // thread-local ring pointer for the on-thread fast path.
+                    if let Some(Some(ring)) = self.io_ring.get() {
+                        // SAFETY: We are on the IOCP thread and sole accessor
+                        // of the ring's SQ/CQ.
+                        unsafe { ioring_thread_state.set_ring(ring) }
+                            .process_completions(&mut wakers);
+                    }
 
-            if state.state.can_sleep() {
-                let deadline = state.timers.next_deadline();
-                state.state.sleep(deadline);
-                drop(state);
+                    wakers.wake();
 
-                let timeout = deadline.map(|deadline| {
-                    let now = Instant::now();
-                    deadline.max(now) - now
-                });
+                    match fut.poll_unpin(&mut cx) {
+                        Poll::Ready(r) => break r,
+                        Poll::Pending => {}
+                    }
 
-                // Get the next entries from the port.
-                let mut entries = [Default::default(); 16];
-                let n = self.port.get(&mut entries, timeout);
+                    state = self.state.lock();
 
-                // Block unnecessary wakeups.
-                let _ = self.state.lock().state.wake();
-
-                // Process the entries.
-                for entry in &entries[..n] {
-                    match entry.lpCompletionKey {
-                        KEY_WAKEUP => {}
-                        KEY_WAIT_COMPLETE => {
-                            let wait =
-                                unsafe { Arc::from_raw(entry.lpOverlapped.cast::<WaitOp>()) };
-                            wait.wait_complete(&mut wakers);
+                    if state.state.can_sleep() {
+                        // Flush all queued IoRing SQEs in one SubmitIoRing call
+                        // and drain immediate (e.g. cached) completions before
+                        // deciding whether to sleep on the IOCP.
+                        if let Some(Some(ring)) = self.io_ring.get() {
+                            drop(state);
+                            {
+                                // SAFETY: On the IOCP thread, sole SQ/CQ accessor.
+                                let mut local = unsafe { ioring_thread_state.set_ring(ring) };
+                                local.flush_and_drain(&mut wakers);
+                                if wakers.is_empty() {
+                                    local.arm_wait(&self.port, KEY_IORING);
+                                }
+                            }
+                            if !wakers.is_empty() {
+                                state = self.state.lock();
+                                continue;
+                            }
+                            state = self.state.lock();
+                            if !state.state.can_sleep() {
+                                continue;
+                            }
                         }
-                        KEY_AFD => unsafe {
-                            AfdSocketReady::io_complete(
-                                self.as_ref(),
-                                entry.lpOverlapped,
-                                &mut wakers,
-                            );
-                        },
-                        KEY_FILE => unsafe {
-                            overlapped_io_done(entry.lpOverlapped, &mut wakers);
-                        },
-                        key => panic!("unknown key {:#x}", key),
+
+                        let deadline = state.timers.next_deadline();
+                        state.state.sleep(deadline);
+                        drop(state);
+
+                        let timeout = deadline.map(|deadline| {
+                            let now = Instant::now();
+                            deadline.max(now) - now
+                        });
+
+                        // Get the next entries from the port.
+                        let mut entries = [Default::default(); 16];
+                        let n = self.port.get(&mut entries, timeout);
+
+                        // Block unnecessary wakeups.
+                        let _ = self.state.lock().state.wake();
+
+                        // Process the entries.
+                        for entry in &entries[..n] {
+                            match entry.lpCompletionKey {
+                                KEY_WAKEUP => {}
+                                KEY_WAIT_COMPLETE => {
+                                    let wait = unsafe {
+                                        Arc::from_raw(entry.lpOverlapped.cast::<WaitOp>())
+                                    };
+                                    wait.wait_complete(&mut wakers);
+                                }
+                                KEY_AFD => unsafe {
+                                    AfdSocketReady::io_complete(
+                                        self.as_ref(),
+                                        entry.lpOverlapped,
+                                        &mut wakers,
+                                    );
+                                },
+                                KEY_FILE => unsafe {
+                                    overlapped_io_done(entry.lpOverlapped, &mut wakers);
+                                },
+                                KEY_IORING => {
+                                    if let Some(Some(ring)) = self.io_ring.get() {
+                                        // SAFETY: On the IOCP thread.
+                                        unsafe { ioring_thread_state.set_ring(ring) }
+                                            .on_wait_complete();
+                                    }
+                                }
+                                key => panic!("unknown key {:#x}", key),
+                            }
+                        }
+
+                        state = self.state.lock();
                     }
                 }
-
-                state = self.state.lock();
-            }
-        }
+            })
+        })
     }
 }
 
@@ -579,6 +634,32 @@ impl IoOverlapped for OverlappedIo {
             disassociate_completion_port(self.handle.0)
                 .expect("caller bug: no pending IO should be in flight");
         }
+    }
+}
+
+impl IoRingDriver for IocpDriver {
+    type Submitter = IocpIoRing;
+
+    fn io_ring_submitter(&self) -> Option<&IocpIoRing> {
+        self.inner
+            .io_ring
+            .get_or_init(|| {
+                let weak = Arc::downgrade(&self.inner);
+                IocpIoRing::try_new(move || {
+                    if let Some(backend) = weak.upgrade() {
+                        backend.post_wake();
+                    }
+                })
+            })
+            .as_ref()
+    }
+}
+
+impl IoRingDriver for Arc<IocpDriver> {
+    type Submitter = IocpIoRing;
+
+    fn io_ring_submitter(&self) -> Option<&IocpIoRing> {
+        self.as_ref().io_ring_submitter()
     }
 }
 

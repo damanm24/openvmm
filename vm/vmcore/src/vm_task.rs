@@ -300,6 +300,20 @@ impl Driver for VmTaskDriver {
         unsafe { self.inner.driver().new_dyn_overlapped_file(handle) }
     }
 
+    #[cfg(windows)]
+    fn io_ring_probe(&self) -> bool {
+        self.inner.driver().io_ring_probe()
+    }
+
+    #[cfg(windows)]
+    unsafe fn io_ring_submit(
+        &self,
+        op: pal_async::windows::ioring::IoRingOp,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + '_>> {
+        // SAFETY: passthru from caller
+        unsafe { self.inner.driver().io_ring_submit(op) }
+    }
+
     #[cfg(target_os = "linux")]
     fn io_uring_probe(&self, opcode: u8) -> bool {
         self.inner.driver().io_uring_probe(opcode)
@@ -573,6 +587,34 @@ pub mod thread {
             self.with_driver(|d| {
                 // SAFETY: passthru from caller
                 unsafe { d.new_dyn_overlapped_file(handle) }
+            })
+        }
+
+        #[cfg(windows)]
+        fn io_ring_probe(&self) -> bool {
+            self.with_driver(|d| d.io_ring_probe())
+        }
+
+        #[cfg(windows)]
+        unsafe fn io_ring_submit(
+            &self,
+            op: pal_async::windows::ioring::IoRingOp,
+        ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + '_>> {
+            use pal_async::windows::ioring::{IoRingDriver, IoRingSubmit};
+            Box::pin(async move {
+                // Upgrade the thread-local weak driver to a strong reference so
+                // the owning IOCP pool stays alive until the I/O completes.
+                let driver =
+                    CURRENT_DRIVER.with(|cell| cell.borrow(|weak| weak.and_then(|w| w.upgrade())));
+                let driver = driver.as_ref().unwrap_or(&self.default);
+                // SAFETY: passthru from caller
+                unsafe {
+                    driver
+                        .io_ring_submitter()
+                        .ok_or(std::io::ErrorKind::Unsupported)?
+                        .submit(op)
+                        .await
+                }
             })
         }
 

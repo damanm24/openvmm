@@ -35,6 +35,7 @@ mod waker;
 pub mod windows {
     pub use super::sys::iocp::IocpDriver;
     pub use super::sys::iocp::IocpPool;
+    pub use super::sys::ioring;
     pub use super::sys::overlapped;
     pub use super::sys::pipe;
     pub use super::sys::tp::TpPool;

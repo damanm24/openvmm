@@ -12,6 +12,7 @@ use disk_backend::DiskIo;
 use disk_backend::resolve::ResolveDiskParameters;
 use disk_backend::resolve::ResolvedDisk;
 use disk_file::FileDisk;
+use disk_ioring::IoRingDisk;
 use guid::Guid;
 use inspect::Inspect;
 use mesh::MeshPayload;
@@ -889,10 +890,26 @@ impl ResolveResource<DiskHandleKind, OpenVhdmpDiskConfig> for VhdmpDiskResolver 
         input: ResolveDiskParameters<'_>,
     ) -> Result<Self::Output, Self::Error> {
         ResolvedDisk::new(
-            VhdmpDisk::new(rsrc.0, input.read_only).map_err(ResolveVhdmpDiskError::Vhdmp)?,
+            VhdmpDisk::new_with_driver(rsrc.0, input.read_only, input.driver_source.current())
+                .map_err(ResolveVhdmpDiskError::Vhdmp)?,
         )
         .map_err(ResolveVhdmpDiskError::InvalidDisk)
     }
+}
+
+#[derive(Debug, Inspect)]
+#[inspect(tag = "io_backend")]
+enum IoBackend {
+    IoRing(#[inspect(flatten)] IoRingDisk),
+    File {
+        #[inspect(flatten)]
+        vhd: Arc<FileDisk>,
+        /// Lock used to serialize IOs, since FileDisk currently cannot handle
+        /// multiple concurrent IOs on files opened with FILE_FLAG_OVERLAPPED on
+        /// Windows (and the VHDMP handle is opened with FILE_FLAG_OVERLAPPED).
+        #[inspect(skip)]
+        io_lock: Arc<futures::lock::Mutex<()>>,
+    },
 }
 
 /// Implementation of [`DiskIo`] for VHD and VHDX files, using the VHDMP driver
@@ -900,12 +917,7 @@ impl ResolveResource<DiskHandleKind, OpenVhdmpDiskConfig> for VhdmpDiskResolver 
 #[derive(Debug, Inspect)]
 pub struct VhdmpDisk {
     #[inspect(flatten)]
-    vhd: Arc<FileDisk>,
-    /// Lock uses to serialize IOs, since FileDisk currently cannot handle
-    /// multiple concurrent IOs on files opened with FILE_FLAG_OVERLAPPED on
-    /// Windows (and the VHDMP handle is opened with FILE_FLAG_OVERLAPPED).
-    #[inspect(skip)]
-    io_lock: Arc<futures::lock::Mutex<()>>,
+    backend: IoBackend,
     disk_id: Guid,
     unmap_cap: scsi::UnmapCapabilities,
 }
@@ -925,6 +937,9 @@ pub enum Error {
     #[error("failed to query VHD metadata")]
     /// Error querying disk metadata
     Query(#[source] std::io::Error),
+    #[error("failed to initialize IoRing for VHD")]
+    /// Error initializing the Windows IoRing backend
+    IoRing(#[source] std::io::Error),
     #[error("VHD is not attached for raw access")]
     /// The disk was opened without being attached for raw access.
     NotAttached,
@@ -941,8 +956,51 @@ impl VhdmpDisk {
         }
     }
 
-    /// Creates a disk from an open VHD handle. `vhd` should have been opened via [`OpenOptions::open()`].
+    /// Creates a disk from an open VHD handle using serialized blocking I/O
+    /// (for callers without an async [`pal_async::driver::Driver`]).
+    ///
+    /// Prefer [`Self::new_with_driver`] when an async driver is available to
+    /// enable concurrent batched Windows IoRing I/O.
     pub fn new(vhd: Vhd, read_only: bool) -> Result<Self, Error> {
+        let (file, metadata, disk_id, unmap_cap) = Self::query_metadata(vhd, read_only)?;
+        Ok(Self {
+            backend: IoBackend::File {
+                vhd: Arc::new(FileDisk::with_metadata(file, metadata)),
+                io_lock: Default::default(),
+            },
+            disk_id,
+            unmap_cap,
+        })
+    }
+
+    /// Creates a disk from an open VHD handle backed by the executor's Windows
+    /// IoRing when supported by `driver`, falling back to serialized blocking
+    /// I/O otherwise.
+    pub fn new_with_driver(
+        vhd: Vhd,
+        read_only: bool,
+        driver: impl pal_async::driver::Driver,
+    ) -> Result<Self, Error> {
+        let (file, metadata, disk_id, unmap_cap) = Self::query_metadata(vhd, read_only)?;
+        let backend = match IoRingDisk::try_new(file, metadata, driver).map_err(Error::IoRing)? {
+            Ok(ring) => IoBackend::IoRing(ring.with_fua()),
+            Err(file) => IoBackend::File {
+                vhd: Arc::new(FileDisk::with_metadata(file, metadata)),
+                io_lock: Default::default(),
+            },
+        };
+
+        Ok(Self {
+            backend,
+            disk_id,
+            unmap_cap,
+        })
+    }
+
+    fn query_metadata(
+        vhd: Vhd,
+        read_only: bool,
+    ) -> Result<(fs::File, disk_file::Metadata, Guid, scsi::UnmapCapabilities), Error> {
         // A handle passed in by a client may not have been attached, and
         // metadata queries would then fail with an unrelated error.
         if !vhd.is_attached().map_err(Error::Query)? {
@@ -957,14 +1015,7 @@ impl VhdmpDisk {
             physical_sector_size: vhd.get_physical_sector_size().map_err(Error::Query)?,
             read_only,
         };
-        let vhd = FileDisk::with_metadata(vhd.0, metadata);
-
-        Ok(Self {
-            vhd: Arc::new(vhd),
-            io_lock: Default::default(),
-            disk_id,
-            unmap_cap,
-        })
+        Ok((vhd.0, metadata, disk_id, unmap_cap))
     }
 }
 
@@ -974,15 +1025,24 @@ impl DiskIo for VhdmpDisk {
     }
 
     fn sector_count(&self) -> u64 {
-        self.vhd.sector_count()
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.sector_count(),
+            IoBackend::File { vhd, .. } => vhd.sector_count(),
+        }
     }
 
     fn sector_size(&self) -> u32 {
-        self.vhd.sector_size()
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.sector_size(),
+            IoBackend::File { vhd, .. } => vhd.sector_size(),
+        }
     }
 
     fn is_read_only(&self) -> bool {
-        self.vhd.is_read_only()
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.is_read_only(),
+            IoBackend::File { vhd, .. } => vhd.is_read_only(),
+        }
     }
 
     fn disk_id(&self) -> Option<[u8; 16]> {
@@ -990,11 +1050,17 @@ impl DiskIo for VhdmpDisk {
     }
 
     fn physical_sector_size(&self) -> u32 {
-        self.vhd.physical_sector_size()
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.physical_sector_size(),
+            IoBackend::File { vhd, .. } => vhd.physical_sector_size(),
+        }
     }
 
     fn is_fua_respected(&self) -> bool {
-        self.vhd.is_fua_respected()
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.is_fua_respected(),
+            IoBackend::File { vhd, .. } => vhd.is_fua_respected(),
+        }
     }
 
     async fn read_vectored(
@@ -1002,8 +1068,13 @@ impl DiskIo for VhdmpDisk {
         buffers: &RequestBuffers<'_>,
         sector: u64,
     ) -> Result<(), DiskError> {
-        let _locked = self.io_lock.lock().await;
-        self.vhd.read(buffers, sector).await
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.read_vectored(buffers, sector).await,
+            IoBackend::File { vhd, io_lock } => {
+                let _locked = io_lock.lock().await;
+                vhd.read_vectored(buffers, sector).await
+            }
+        }
     }
 
     async fn write_vectored(
@@ -1012,13 +1083,23 @@ impl DiskIo for VhdmpDisk {
         sector: u64,
         fua: bool,
     ) -> Result<(), DiskError> {
-        let _locked = self.io_lock.lock().await;
-        self.vhd.write(buffers, sector, fua).await
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.write_vectored(buffers, sector, fua).await,
+            IoBackend::File { vhd, io_lock } => {
+                let _locked = io_lock.lock().await;
+                vhd.write_vectored(buffers, sector, fua).await
+            }
+        }
     }
 
     async fn sync_cache(&self) -> Result<(), DiskError> {
-        let _locked = self.io_lock.lock().await;
-        self.vhd.flush().await
+        match &self.backend {
+            IoBackend::IoRing(ring) => ring.sync_cache().await,
+            IoBackend::File { vhd, io_lock } => {
+                let _locked = io_lock.lock().await;
+                vhd.sync_cache().await
+            }
+        }
     }
 
     async fn unmap(
@@ -1040,22 +1121,35 @@ impl DiskIo for VhdmpDisk {
             return Ok(());
         }
 
-        let locked = self.io_lock.clone().lock_owned().await;
-        let vhd = self.vhd.clone();
         let max_sectors = self.unmap_cap.max_sectors;
-        blocking::unblock(move || {
-            // Keep serialization and the handle alive even if the future is dropped.
-            let _locked = locked;
+        let mut run_unmap = move |handle: BorrowedHandle<'_>| {
             while count != 0 {
                 let sectors = count.min(max_sectors.into()) as u32;
-                scsi::unmap(vhd.as_handle(), sector, sectors, block_level_only)?;
+                scsi::unmap(handle, sector, sectors, block_level_only)?;
                 sector += u64::from(sectors);
                 count -= u64::from(sectors);
             }
             Ok(())
-        })
-        .await
-        .map_err(DiskError::Io)
+        };
+        match &self.backend {
+            IoBackend::IoRing(ring) => {
+                let file = ring.file().clone();
+                blocking::unblock(move || run_unmap(file.as_handle()))
+                    .await
+                    .map_err(DiskError::Io)
+            }
+            IoBackend::File { vhd, io_lock } => {
+                let locked = io_lock.clone().lock_owned().await;
+                let vhd = vhd.clone();
+                blocking::unblock(move || {
+                    // Keep serialization and the handle alive even if the future is dropped.
+                    let _locked = locked;
+                    run_unmap(vhd.as_handle())
+                })
+                .await
+                .map_err(DiskError::Io)
+            }
+        }
     }
 
     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
@@ -1092,6 +1186,20 @@ mod tests {
         let path = dir.path().join("trim.vhdx");
         drop(Vhd::create_dynamic(&path, 64, true).unwrap());
         (dir, path)
+    }
+
+    fn open_disk_with_driver(
+        path: &Path,
+        read_only: bool,
+        cached: bool,
+        driver: pal_async::DefaultDriver,
+    ) -> VhdmpDisk {
+        let vhd = VhdmpDisk::options()
+            .read_only(read_only)
+            .cached_io(cached)
+            .open(path)
+            .unwrap();
+        VhdmpDisk::new_with_driver(vhd, read_only, driver).unwrap()
     }
 
     fn open_disk(path: &Path, read_only: bool, cached: bool) -> VhdmpDisk {
@@ -1172,10 +1280,144 @@ mod tests {
     }
 
     #[async_test]
-    async fn vhdx_sector_range_conformance() {
+    async fn vhdx_sector_range_conformance(driver: pal_async::DefaultDriver) {
+        for cached in [true, false] {
+            let (_dir, path) = make_test_vhdx();
+            let disk = disk_backend::Disk::new(open_disk_with_driver(
+                &path,
+                false,
+                cached,
+                driver.clone(),
+            ))
+            .unwrap();
+            storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
+        }
+    }
+
+    #[async_test]
+    async fn ioring_concurrent_rw_fua_unaligned_and_scatter(driver: pal_async::DefaultDriver) {
+        for cached in [true, false] {
+            let (_dir, path) = make_test_vhdx();
+            let disk = open_disk_with_driver(&path, false, cached, driver.clone());
+            if pal_async::windows::ioring::is_supported() {
+                assert!(
+                    matches!(disk.backend, super::IoBackend::IoRing(_)),
+                    "expected IoRing backend when host supports IoRing v3"
+                );
+                assert!(disk.is_fua_respected());
+            }
+
+            // Verify VhdmpDisk futures fit inside disk_backend::ASYNC_DISK_STACK_SIZE (1256 B).
+            {
+                let check_gm = GuestMemory::allocate(4096);
+                let check_bufs = OwnedRequestBuffers::linear(0, 4096, true);
+                let req = check_bufs.buffer(&check_gm);
+                assert!(size_of_val(&disk.read_vectored(&req, 0)) <= 1256);
+                assert!(size_of_val(&disk.write_vectored(&req, 0, false)) <= 1256);
+            }
+
+            // 64 concurrent 4 KiB writes (half with FUA) followed by 64 concurrent reads.
+            const COUNT: usize = 64;
+            const IO_LEN: usize = 4096;
+            let gm = GuestMemory::allocate(COUNT * IO_LEN);
+            for i in 0..COUNT {
+                gm.write_at((i * IO_LEN) as u64, &[i as u8 ^ 0xa5; IO_LEN])
+                    .unwrap();
+            }
+
+            futures::future::try_join_all((0..COUNT).map(|i| {
+                let gm = &gm;
+                let disk = &disk;
+                async move {
+                    let bufs = OwnedRequestBuffers::linear((i * IO_LEN) as u64, IO_LEN, false);
+                    disk.write_vectored(&bufs.buffer(gm), (i * (IO_LEN / 512)) as u64, i % 2 == 0)
+                        .await
+                }
+            }))
+            .await
+            .unwrap();
+            disk.sync_cache().await.unwrap();
+
+            let read_gm = GuestMemory::allocate(COUNT * IO_LEN);
+            futures::future::try_join_all((0..COUNT).map(|i| {
+                let read_gm = &read_gm;
+                let disk = &disk;
+                async move {
+                    let bufs = OwnedRequestBuffers::linear((i * IO_LEN) as u64, IO_LEN, true);
+                    disk.read_vectored(&bufs.buffer(read_gm), (i * (IO_LEN / 512)) as u64)
+                        .await
+                }
+            }))
+            .await
+            .unwrap();
+
+            for i in 0..COUNT {
+                let mut got = vec![0u8; IO_LEN];
+                read_gm.read_at((i * IO_LEN) as u64, &mut got).unwrap();
+                assert_eq!(got, vec![i as u8 ^ 0xa5; IO_LEN], "mismatch at slot {i}");
+            }
+
+            // Unaligned buffer (forces bounce-buffered IoRing path) with 512-byte sector I/O.
+            let unaligned_gm = GuestMemory::allocate(4096);
+            let pattern = vec![0x3c; 512];
+            unaligned_gm.write_at(17, &pattern).unwrap();
+            let write_bufs = OwnedRequestBuffers::new_unaligned(&[0], 17, 512);
+            disk.write_vectored(&write_bufs.buffer(&unaligned_gm), 1024, false)
+                .await
+                .unwrap();
+            let read_bufs = OwnedRequestBuffers::new_unaligned(&[0], 1029, 512);
+            disk.read_vectored(&read_bufs.buffer(&unaligned_gm), 1024)
+                .await
+                .unwrap();
+            let mut got = vec![0u8; 512];
+            unaligned_gm.read_at(1029, &mut got).unwrap();
+            assert_eq!(got, pattern);
+
+            // Non-contiguous GPNs (forces multi-segment zero-copy IoRing path).
+            let scatter_gm = GuestMemory::allocate(6 * 4096);
+            scatter_gm.write_at(0, &[0x11; 4096]).unwrap();
+            scatter_gm.write_at(2 * 4096, &[0x22; 4096]).unwrap();
+            scatter_gm.write_at(4 * 4096, &[0x33; 4096]).unwrap();
+            let scatter_write = OwnedRequestBuffers::new(&[0, 2, 4]);
+            disk.write_vectored(&scatter_write.buffer(&scatter_gm), 2048, false)
+                .await
+                .unwrap();
+            let scatter_read = OwnedRequestBuffers::new(&[1, 3, 5]);
+            disk.read_vectored(&scatter_read.buffer(&scatter_gm), 2048)
+                .await
+                .unwrap();
+            for (page, expected) in [(1, 0x11), (3, 0x22), (5, 0x33)] {
+                let mut buf = vec![0u8; 4096];
+                scatter_gm.read_at(page * 4096, &mut buf).unwrap();
+                assert_eq!(buf, vec![expected; 4096]);
+            }
+        }
+    }
+
+    #[async_test]
+    async fn blocking_fallback_cancelled_futures_preserve_disk_usability() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Waker};
+
         let (_dir, path) = make_test_vhdx();
-        let disk = disk_backend::Disk::new(open_disk(&path, false, true)).unwrap();
-        storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
+        let disk = open_disk(&path, false, false);
+        write_bytes(&disk, 0, &[0x7e; 64 * 1024]).await;
+        disk.sync_cache().await.unwrap();
+
+        let cx_waker = Waker::noop();
+        let mut cx = Context::from_waker(cx_waker);
+
+        {
+            let gm = GuestMemory::allocate(64 * 1024);
+            let bufs = OwnedRequestBuffers::linear(0, 64 * 1024, true);
+            let req = bufs.buffer(&gm);
+            let mut fut = pin!(disk.read_vectored(&req, 0));
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+
+        // Disk remains completely healthy after cancellations.
+        assert_eq!(read_bytes(&disk, 0, 4096).await, vec![0x7e; 4096]);
     }
 
     #[async_test]

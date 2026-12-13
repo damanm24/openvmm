@@ -19,6 +19,7 @@ cfg_select! {
         use std::os::unix::prelude::*;
     }
     windows => {
+        use crate::sys::ioring::IoRingDriver;
         use crate::sys::overlapped::IoOverlapped;
         use crate::sys::overlapped::OverlappedIoDriver;
         use std::os::windows::prelude::*;
@@ -83,6 +84,27 @@ pub trait Driver: 'static + Send + Sync {
         &self,
         handle: RawHandle,
     ) -> io::Result<PollImpl<dyn IoOverlapped>>;
+
+    /// Returns whether Windows IoRing v3 is supported by this driver.
+    #[cfg(windows)]
+    fn io_ring_probe(&self) -> bool;
+
+    /// Submits a Windows IoRing operation for deferred batched execution.
+    ///
+    /// Returns a future that completes with the transferred byte count (or `0`
+    /// for flush). The future **aborts the process** if dropped while the I/O
+    /// is in flight.
+    ///
+    /// # Safety
+    ///
+    /// The file handle and any buffer referenced by `op` must remain valid for
+    /// the lifetime of the returned future (and if leaked, must remain valid as
+    /// well).
+    #[cfg(windows)]
+    unsafe fn io_ring_submit(
+        &self,
+        op: crate::windows::ioring::IoRingOp,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<usize>> + Send + '_>>;
 
     /// Returns whether the given opcode is supported by the ring.
     #[cfg(target_os = "linux")]
@@ -228,7 +250,14 @@ where
 #[cfg(windows)]
 impl<T> Driver for T
 where
-    T: 'static + Send + Sync + TimerDriver + SocketReadyDriver + WaitDriver + OverlappedIoDriver,
+    T: 'static
+        + Send
+        + Sync
+        + TimerDriver
+        + SocketReadyDriver
+        + WaitDriver
+        + OverlappedIoDriver
+        + IoRingDriver,
 {
     fn new_dyn_timer(&self) -> PollImpl<dyn PollTimer> {
         smallbox::smallbox!(self.new_timer())
@@ -251,6 +280,30 @@ where
             self.new_overlapped_file(handle)
         }?))
     }
+
+    fn io_ring_probe(&self) -> bool {
+        use crate::windows::ioring::IoRingSubmit as _;
+
+        self.io_ring_submitter()
+            .is_some_and(|submitter| submitter.probe())
+    }
+
+    unsafe fn io_ring_submit(
+        &self,
+        op: crate::windows::ioring::IoRingOp,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<usize>> + Send + '_>> {
+        use crate::windows::ioring::IoRingSubmit as _;
+
+        Box::pin(async move {
+            // SAFETY: caller guarantees contract
+            unsafe {
+                self.io_ring_submitter()
+                    .ok_or(io::ErrorKind::Unsupported)?
+                    .submit(op)
+            }
+            .await
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -312,6 +365,18 @@ impl Driver for Box<dyn Driver> {
         // SAFETY: caller guarantees contract
         unsafe { self.as_ref().new_dyn_overlapped_file(handle) }
     }
+
+    fn io_ring_probe(&self) -> bool {
+        self.as_ref().io_ring_probe()
+    }
+
+    unsafe fn io_ring_submit(
+        &self,
+        op: crate::windows::ioring::IoRingOp,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<usize>> + Send + '_>> {
+        // SAFETY: caller guarantees contract
+        unsafe { self.as_ref().io_ring_submit(op) }
+    }
 }
 
 #[cfg(unix)]
@@ -372,6 +437,18 @@ impl Driver for Arc<dyn Driver> {
     ) -> io::Result<PollImpl<dyn IoOverlapped>> {
         // SAFETY: caller guarantees contract
         unsafe { self.as_ref().new_dyn_overlapped_file(handle) }
+    }
+
+    fn io_ring_probe(&self) -> bool {
+        self.as_ref().io_ring_probe()
+    }
+
+    unsafe fn io_ring_submit(
+        &self,
+        op: crate::windows::ioring::IoRingOp,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<usize>> + Send + '_>> {
+        // SAFETY: caller guarantees contract
+        unsafe { self.as_ref().io_ring_submit(op) }
     }
 }
 

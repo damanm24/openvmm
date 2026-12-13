@@ -487,6 +487,14 @@ pub struct OverlappedIo {
     handle: SendSyncRawHandle,
 }
 
+impl super::ioring::IoRingDriver for TpPool {
+    type Submitter = super::ioring::NoIoRing;
+
+    fn io_ring_submitter(&self) -> Option<&Self::Submitter> {
+        None
+    }
+}
+
 impl OverlappedIoDriver for TpPool {
     type OverlappedIo = OverlappedIo;
 
