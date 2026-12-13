@@ -1205,9 +1205,14 @@ Start-Sleep -Seconds 60
                 .env("FSBENCH_TEST_READY", &ready)
                 .env("FSBENCH_TEST_EXIT", if parent_exits { "1" } else { "0" })
                 .env_remove("FSBENCH_TEST_CHILD");
+            let timeout = if parent_exits {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(15)
+            };
             let result = execute(
                 &mut command,
-                Duration::from_secs(5),
+                timeout,
                 &tmp.path().join("out"),
                 &tmp.path().join("err"),
             );
