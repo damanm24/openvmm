@@ -366,11 +366,21 @@ impl Fuse for VirtioFs {
     }
 
     fn read(&self, _request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
-        let file = self.get_file(arg.fh)?;
         let mut buffer = vec![0u8; arg.size as usize];
-        let size = file.read(&mut buffer, arg.offset)?;
+        let size = self.read_into(_request, arg, &mut buffer)?;
         buffer.truncate(size);
         Ok(buffer)
+    }
+
+    fn read_into(
+        &self,
+        _request: &Request,
+        arg: &fuse_read_in,
+        buf: &mut [u8],
+    ) -> lx::Result<usize> {
+        let file = self.get_file(arg.fh)?;
+        let len = (arg.size as usize).min(buf.len());
+        file.read(&mut buf[..len], arg.offset)
     }
 
     fn write(&self, request: &Request, arg: &fuse_write_in, data: &[u8]) -> lx::Result<usize> {

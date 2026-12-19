@@ -22,6 +22,7 @@ pub use request::FuseOperation;
 pub use request::Request;
 pub use request::RequestReader;
 pub use request::check_name;
+pub use session::IoBuffer;
 pub use session::Session;
 pub use session::SessionInfo;
 pub use session::saved_state::SessionInfoState;
@@ -172,6 +173,22 @@ pub trait Fuse {
     /// Reads data from an open file.
     fn read(&self, _request: &Request, _arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
         Err(lx::Error::ENOSYS)
+    }
+
+    /// Reads data from an open file into `buf`, returning the number of bytes read.
+    ///
+    /// Implementations that can read directly into a caller-supplied buffer should
+    /// override this method to avoid allocating a `Vec` on every read.
+    fn read_into(
+        &self,
+        request: &Request,
+        arg: &fuse_read_in,
+        buf: &mut [u8],
+    ) -> lx::Result<usize> {
+        let data = self.read(request, arg)?;
+        let len = data.len().min(buf.len());
+        buf[..len].copy_from_slice(&data[..len]);
+        Ok(len)
     }
 
     /// Writes data to an open file.

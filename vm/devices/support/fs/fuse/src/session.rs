@@ -43,6 +43,49 @@ const MIN_SUPPORTED_MINOR: u32 = 27;
 // a difference.
 const PAGE_SIZE: u32 = 4096;
 
+/// Maximum capacity retained by an [`IoBuffer`] between requests.
+const MAX_RETAINED_IO_BUFFER_CAPACITY: usize = (DEFAULT_MAX_PAGES * PAGE_SIZE) as usize;
+
+/// A reusable scratch buffer for FUSE data operations.
+///
+/// Keeping one `IoBuffer` per worker avoids allocating and zero-filling a fresh
+/// `Vec<u8>` on every `FUSE_READ`.
+#[derive(Default)]
+pub struct IoBuffer {
+    buf: Vec<u8>,
+}
+
+impl IoBuffer {
+    /// Creates an empty reusable I/O buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ensures the buffer is at least `len` bytes long and returns a mutable
+    /// slice of exactly `len` bytes.
+    ///
+    /// Bytes beyond what the caller writes may contain data from previous
+    /// operations; callers must only read bytes they overwrite.
+    pub fn prepare(&mut self, len: usize) -> lx::Result<&mut [u8]> {
+        if self.buf.len() < len {
+            self.buf
+                .try_reserve(len - self.buf.len())
+                .map_err(|_| lx::Error::ENOMEM)?;
+            self.buf.resize(len, 0);
+        }
+        Ok(&mut self.buf[..len])
+    }
+
+    /// Shrinks the buffer back to [`MAX_RETAINED_IO_BUFFER_CAPACITY`] if an
+    /// unusually large request grew it past that bound.
+    pub fn trim(&mut self) {
+        if self.buf.capacity() > MAX_RETAINED_IO_BUFFER_CAPACITY {
+            self.buf.truncate(MAX_RETAINED_IO_BUFFER_CAPACITY);
+            self.buf.shrink_to_fit();
+        }
+    }
+}
+
 /// A FUSE session for a file system.
 ///
 /// Handles negotiation and dispatching requests to the file system.
@@ -81,8 +124,21 @@ impl Session {
         sender: &mut impl ReplySender,
         mapper: Option<&dyn Mapper>,
     ) {
+        self.dispatch_with_buffer(request, sender, mapper, &mut IoBuffer::new());
+    }
+
+    /// Dispatch a FUSE request using a caller-owned reusable [`IoBuffer`] to
+    /// avoid per-request heap allocations on data reads.
+    pub fn dispatch_with_buffer(
+        &self,
+        request: Request,
+        sender: &mut impl ReplySender,
+        mapper: Option<&dyn Mapper>,
+        io_buf: &mut IoBuffer,
+    ) {
         let unique = request.unique();
-        let result = self.dispatch_helper(request, sender, mapper);
+        let result = self.dispatch_helper(request, sender, mapper, io_buf);
+        io_buf.trim();
 
         match result {
             Err(OperationError::FsError(e)) => {
@@ -132,6 +188,7 @@ impl Session {
         request: Request,
         sender: &mut impl ReplySender,
         mapper: Option<&dyn Mapper>,
+        io_buf: &mut IoBuffer,
     ) -> Result<(), OperationError> {
         if !self.is_initialized() {
             // Another queue can see the INIT reply before the sender returns.
@@ -211,8 +268,11 @@ impl Session {
                 self.send_release_if_interrupted(&request, sender, out.fh, arg.flags, out, false)?;
             }
             FuseOperation::Read { arg } => {
-                let out = self.fs.read(&request, arg)?;
-                Self::send_max_size(sender, request.unique(), &out, arg.size)?;
+                let size = arg.size as usize;
+                let buf = io_buf.prepare(size)?;
+                let n = self.fs.read_into(&request, arg, buf)?;
+                assert!(n <= size);
+                Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
             }
             FuseOperation::Write { arg, data } => {
                 let out = self.fs.write(&request, arg, data)?;
@@ -1270,5 +1330,101 @@ mod tests {
         data[296] = 0x00;
 
         data
+    }
+
+    fn make_read_request(unique: u64, offset: u64, size: u32) -> Vec<u8> {
+        let header = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_read_in>()) as u32,
+            opcode: FUSE_READ,
+            unique,
+            nodeid: 2,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            padding: 0,
+        };
+        let read_in = fuse_read_in {
+            fh: 1,
+            offset,
+            size,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let mut data = Vec::new();
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(read_in.as_bytes());
+        data
+    }
+
+    #[test]
+    fn dispatch_with_buffer_reuses_allocation_and_truncates_short_reads() {
+        struct ReadIntoFs {
+            content: Vec<u8>,
+        }
+
+        impl Fuse for ReadIntoFs {
+            fn read_into(
+                &self,
+                _request: &Request,
+                arg: &fuse_read_in,
+                buf: &mut [u8],
+            ) -> lx::Result<usize> {
+                let start = (arg.offset as usize).min(self.content.len());
+                let avail = &self.content[start..];
+                let len = avail.len().min(buf.len());
+                buf[..len].copy_from_slice(&avail[..len]);
+                Ok(len)
+            }
+        }
+
+        let session = Session::new(ReadIntoFs {
+            content: b"0123456789abcdef".to_vec(),
+        });
+        let mut io_buf = IoBuffer::new();
+        let mut sender = CapturingSender::default();
+        session.dispatch_with_buffer(
+            Request::new(FUSE_INIT_REQUEST).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+
+        // First read grows the buffer to 16 bytes.
+        let req1 = make_read_request(2, 0, 16);
+        session.dispatch_with_buffer(
+            Request::new(req1.as_slice()).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+        assert_eq!(
+            &sender.data[size_of::<fuse_out_header>()..],
+            b"0123456789abcdef"
+        );
+        let ptr_after_first = io_buf.buf.as_ptr();
+
+        // Second read requests 16 bytes near EOF (only 3 bytes remain): must reuse
+        // the same allocation and must not leak stale bytes from the first read.
+        let req2 = make_read_request(3, 13, 16);
+        session.dispatch_with_buffer(
+            Request::new(req2.as_slice()).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+        assert_eq!(&sender.data[size_of::<fuse_out_header>()..], b"def");
+        assert_eq!(io_buf.buf.as_ptr(), ptr_after_first);
+    }
+
+    #[test]
+    fn io_buffer_trims_oversized_capacity() {
+        let mut io_buf = IoBuffer::new();
+        let oversized = MAX_RETAINED_IO_BUFFER_CAPACITY + 4096;
+        assert_eq!(io_buf.prepare(oversized).unwrap().len(), oversized);
+        assert!(io_buf.buf.capacity() >= oversized);
+        io_buf.trim();
+        assert!(io_buf.buf.capacity() <= MAX_RETAINED_IO_BUFFER_CAPACITY);
     }
 }

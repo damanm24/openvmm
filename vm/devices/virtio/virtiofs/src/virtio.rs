@@ -221,6 +221,7 @@ impl VirtioDevice for VirtioFsDevice {
             VirtioFsQueue {
                 queue,
                 mem: resources.guest_memory,
+                io_buf: fuse::IoBuffer::new(),
             },
         );
         tc.start();
@@ -275,6 +276,7 @@ struct VirtioFsWorker {
 struct VirtioFsQueue {
     queue: VirtioQueue,
     mem: GuestMemory,
+    io_buf: fuse::IoBuffer,
 }
 
 impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
@@ -290,7 +292,8 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
             let Some(work) = work else { break };
             match work {
                 Ok(work) => {
-                    let bytes = process_virtiofs_request(self, &state.mem, &work);
+                    let bytes =
+                        process_virtiofs_request(self, &state.mem, &work, &mut state.io_buf);
                     state.queue.complete(work, bytes);
                 }
                 Err(err) => {
@@ -336,6 +339,7 @@ fn process_virtiofs_request(
     worker: &VirtioFsWorker,
     mem: &GuestMemory,
     work: &VirtioQueueCallbackWork,
+    io_buf: &mut fuse::IoBuffer,
 ) -> u32 {
     // Parse the request.
     let reader = VirtioPayloadReader::new(mem, work);
@@ -371,10 +375,11 @@ fn process_virtiofs_request(
             region: shared_memory_region.as_ref(),
             size: worker.shared_memory_size,
         });
-    worker.fs.dispatch(
+    worker.fs.dispatch_with_buffer(
         request,
         &mut sender,
         mapper.as_ref().map(|x| x as &dyn fuse::Mapper),
+        io_buf,
     );
     sender.bytes_written
 }
