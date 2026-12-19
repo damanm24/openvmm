@@ -343,7 +343,7 @@ fn process_virtiofs_request(
 ) -> u32 {
     // Parse the request.
     let reader = VirtioPayloadReader::new(mem, work);
-    let request = match fuse::Request::new(reader) {
+    let request = match fuse::Request::new_with_buffer(reader, io_buf) {
         Ok(request) => request,
         Err(e) => {
             tracing::error!(

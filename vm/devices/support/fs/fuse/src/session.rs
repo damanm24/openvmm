@@ -46,10 +46,41 @@ const PAGE_SIZE: u32 = 4096;
 /// Maximum capacity retained by an [`IoBuffer`] between requests.
 const MAX_RETAINED_IO_BUFFER_CAPACITY: usize = (DEFAULT_MAX_PAGES * PAGE_SIZE) as usize;
 
+/// Owned payload bytes backed by a reusable [`Vec<u8>`].
+///
+/// The backing `Vec` keeps its high-water initialized length so recycling it
+/// into an [`IoBuffer`] avoids re-zeroing memory when larger and smaller I/O
+/// requests interleave.
+pub struct IoSliceBuf {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl IoSliceBuf {
+    /// Wraps a `Vec<u8>` whose full length is active payload data.
+    pub fn from_vec(buf: Vec<u8>) -> Self {
+        let len = buf.len();
+        Self { buf, len }
+    }
+
+    /// Returns the active payload slice.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::ops::Deref for IoSliceBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// A reusable scratch buffer for FUSE data operations.
 ///
 /// Keeping one `IoBuffer` per worker avoids allocating and zero-filling a fresh
-/// `Vec<u8>` on every `FUSE_READ`.
+/// `Vec<u8>` on every `FUSE_READ` and `FUSE_WRITE`.
 #[derive(Default)]
 pub struct IoBuffer {
     buf: Vec<u8>,
@@ -74,6 +105,30 @@ impl IoBuffer {
             self.buf.resize(len, 0);
         }
         Ok(&mut self.buf[..len])
+    }
+
+    /// Reads `len` bytes from `reader` into the reusable buffer and returns
+    /// ownership as an [`IoSliceBuf`].
+    ///
+    /// If reading fails, the backing allocation remains inside `self`.
+    pub(crate) fn read_from(
+        &mut self,
+        reader: &mut impl RequestReader,
+        len: usize,
+    ) -> lx::Result<IoSliceBuf> {
+        let slice = self.prepare(len)?;
+        reader.read_exact(slice)?;
+        let buf = std::mem::take(&mut self.buf);
+        Ok(IoSliceBuf { buf, len })
+    }
+
+    /// Reclaims the backing allocation from an [`IoSliceBuf`] and trims it if
+    /// it exceeded [`MAX_RETAINED_IO_BUFFER_CAPACITY`].
+    pub(crate) fn restore(&mut self, slice_buf: IoSliceBuf) {
+        if slice_buf.buf.capacity() > self.buf.capacity() {
+            self.buf = slice_buf.buf;
+        }
+        self.trim();
     }
 
     /// Shrinks the buffer back to [`MAX_RETAINED_IO_BUFFER_CAPACITY`] if an
@@ -128,7 +183,7 @@ impl Session {
     }
 
     /// Dispatch a FUSE request using a caller-owned reusable [`IoBuffer`] to
-    /// avoid per-request heap allocations on data reads.
+    /// avoid per-request heap allocations on data reads and writes.
     pub fn dispatch_with_buffer(
         &self,
         request: Request,
@@ -137,7 +192,8 @@ impl Session {
         io_buf: &mut IoBuffer,
     ) {
         let unique = request.unique();
-        let result = self.dispatch_helper(request, sender, mapper, io_buf);
+        let result = self.dispatch_helper(&request, sender, mapper, io_buf);
+        request.recycle_buffer(io_buf);
         io_buf.trim();
 
         match result {
@@ -185,7 +241,7 @@ impl Session {
     /// encounters an error.
     fn dispatch_helper(
         &self,
-        request: Request,
+        request: &Request,
         sender: &mut impl ReplySender,
         mapper: Option<&dyn Mapper>,
         io_buf: &mut IoBuffer,
@@ -212,42 +268,42 @@ impl Session {
                 return Err((*e).into());
             }
             FuseOperation::Lookup { name } => {
-                let out = self.fs.lookup(&request, name)?;
+                let out = self.fs.lookup(request, name)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::Forget { arg } => {
                 self.fs.forget(request.node_id(), arg.nlookup);
             }
             FuseOperation::GetAttr { arg } => {
-                let out = self.fs.get_attr(&request, arg.getattr_flags, arg.fh)?;
+                let out = self.fs.get_attr(request, arg.getattr_flags, arg.fh)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::SetAttr { arg } => {
-                let out = self.fs.set_attr(&request, arg)?;
+                let out = self.fs.set_attr(request, arg)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::ReadLink {} => {
-                let out = self.fs.read_link(&request)?;
+                let out = self.fs.read_link(request)?;
                 sender.send_string(request.unique(), out)?;
             }
             FuseOperation::Symlink { name, target } => {
-                let out = self.fs.symlink(&request, name, target)?;
+                let out = self.fs.symlink(request, name, target)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::MkNod { arg, name } => {
-                let out = self.fs.mknod(&request, name, arg)?;
+                let out = self.fs.mknod(request, name, arg)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::MkDir { arg, name } => {
-                let out = self.fs.mkdir(&request, name, arg)?;
+                let out = self.fs.mkdir(request, name, arg)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::Unlink { name } => {
-                self.fs.unlink(&request, name)?;
+                self.fs.unlink(request, name)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::RmDir { name } => {
-                self.fs.rmdir(&request, name)?;
+                self.fs.rmdir(request, name)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Rename {
@@ -255,27 +311,27 @@ impl Session {
                 name,
                 new_name,
             } => {
-                self.fs.rename(&request, name, arg.newdir, new_name, 0)?;
+                self.fs.rename(request, name, arg.newdir, new_name, 0)?;
 
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Link { arg, name } => {
-                let out = self.fs.link(&request, name, arg.oldnodeid)?;
+                let out = self.fs.link(request, name, arg.oldnodeid)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::Open { arg } => {
-                let out = self.fs.open(&request, arg.flags)?;
-                self.send_release_if_interrupted(&request, sender, out.fh, arg.flags, out, false)?;
+                let out = self.fs.open(request, arg.flags)?;
+                self.send_release_if_interrupted(request, sender, out.fh, arg.flags, out, false)?;
             }
             FuseOperation::Read { arg } => {
                 let size = arg.size as usize;
                 let buf = io_buf.prepare(size)?;
-                let n = self.fs.read_into(&request, arg, buf)?;
+                let n = self.fs.read_into(request, arg, buf)?;
                 assert!(n <= size);
                 Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
             }
             FuseOperation::Write { arg, data } => {
-                let out = self.fs.write(&request, arg, data)?;
+                let out = self.fs.write(request, arg, data)?;
                 sender.send_arg(
                     request.unique(),
                     fuse_write_out {
@@ -285,24 +341,24 @@ impl Session {
                 )?;
             }
             FuseOperation::StatFs {} => {
-                let out = self.fs.statfs(&request)?;
+                let out = self.fs.statfs(request)?;
                 sender.send_arg(request.unique(), fuse_statfs_out { st: out })?;
             }
             FuseOperation::Release { arg } => {
-                self.fs.release(&request, arg)?;
+                self.fs.release(request, arg)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::FSync { arg } => {
-                self.fs.fsync(&request, arg.fh, arg.fsync_flags)?;
+                self.fs.fsync(request, arg.fh, arg.fsync_flags)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::SetXAttr { arg, name, value } => {
-                self.fs.set_xattr(&request, name, value, arg.flags)?;
+                self.fs.set_xattr(request, name, value, arg.flags)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::GetXAttr { arg, name } => {
                 if arg.size == 0 {
-                    let out = self.fs.get_xattr_size(&request, name)?;
+                    let out = self.fs.get_xattr_size(request, name)?;
                     sender.send_arg(
                         request.unique(),
                         fuse_getxattr_out {
@@ -311,13 +367,13 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let out = self.fs.get_xattr(&request, name, arg.size)?;
+                    let out = self.fs.get_xattr(request, name, arg.size)?;
                     Self::send_max_size(sender, request.unique(), &out, arg.size)?;
                 }
             }
             FuseOperation::ListXAttr { arg } => {
                 if arg.size == 0 {
-                    let out = self.fs.list_xattr_size(&request)?;
+                    let out = self.fs.list_xattr_size(request)?;
                     sender.send_arg(
                         request.unique(),
                         fuse_getxattr_out {
@@ -326,16 +382,16 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let out = self.fs.list_xattr(&request, arg.size)?;
+                    let out = self.fs.list_xattr(request, arg.size)?;
                     Self::send_max_size(sender, request.unique(), &out, arg.size)?;
                 }
             }
             FuseOperation::RemoveXAttr { name } => {
-                self.fs.remove_xattr(&request, name)?;
+                self.fs.remove_xattr(request, name)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Flush { arg } => {
-                self.fs.flush(&request, arg)?;
+                self.fs.flush(request, arg)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Init { arg: _ } => {
@@ -343,41 +399,41 @@ impl Session {
                 return Err(lx::Error::EIO.into());
             }
             FuseOperation::OpenDir { arg } => {
-                let out = self.fs.open_dir(&request, arg.flags)?;
-                self.send_release_if_interrupted(&request, sender, out.fh, arg.flags, out, true)?;
+                let out = self.fs.open_dir(request, arg.flags)?;
+                self.send_release_if_interrupted(request, sender, out.fh, arg.flags, out, true)?;
             }
             FuseOperation::ReadDir { arg } => {
-                let out = self.fs.read_dir(&request, arg)?;
+                let out = self.fs.read_dir(request, arg)?;
                 Self::send_max_size(sender, request.unique(), &out, arg.size)?;
             }
             FuseOperation::ReleaseDir { arg } => {
-                self.fs.release_dir(&request, arg)?;
+                self.fs.release_dir(request, arg)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::FSyncDir { arg } => {
-                self.fs.fsync_dir(&request, arg.fh, arg.fsync_flags)?;
+                self.fs.fsync_dir(request, arg.fh, arg.fsync_flags)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::GetLock { arg } => {
-                let out = self.fs.get_lock(&request, arg)?;
+                let out = self.fs.get_lock(request, arg)?;
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::SetLock { arg } => {
-                self.fs.set_lock(&request, arg, false)?;
+                self.fs.set_lock(request, arg, false)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::SetLockSleep { arg } => {
-                self.fs.set_lock(&request, arg, true)?;
+                self.fs.set_lock(request, arg, true)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Access { arg } => {
-                self.fs.access(&request, arg.mask)?;
+                self.fs.access(request, arg.mask)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Create { arg, name } => {
-                let out = self.fs.create(&request, name, arg)?;
+                let out = self.fs.create(request, name, arg)?;
                 self.send_release_if_interrupted(
-                    &request,
+                    request,
                     sender,
                     out.open.fh,
                     arg.flags,
@@ -392,7 +448,7 @@ impl Session {
                 return Err(lx::Error::ENOSYS.into());
             }
             FuseOperation::BMap { arg } => {
-                let out = self.fs.block_map(&request, arg.block, arg.blocksize)?;
+                let out = self.fs.block_map(request, arg.block, arg.blocksize)?;
                 sender.send_arg(request.unique(), fuse_bmap_out { block: out })?;
             }
             FuseOperation::Destroy {} => {
@@ -403,7 +459,7 @@ impl Session {
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::Ioctl { arg, data } => {
-                let out = self.fs.ioctl(&request, arg, data)?;
+                let out = self.fs.ioctl(request, arg, data)?;
                 if out.1.len() > arg.out_size as usize {
                     return Err(lx::Error::EINVAL.into());
                 }
@@ -436,11 +492,11 @@ impl Session {
                 self.batch_forget(arg.count, nodes);
             }
             FuseOperation::FAllocate { arg } => {
-                self.fs.fallocate(&request, arg)?;
+                self.fs.fallocate(request, arg)?;
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::ReadDirPlus { arg } => {
-                let out = self.fs.read_dir_plus(&request, arg)?;
+                let out = self.fs.read_dir_plus(request, arg)?;
                 Self::send_max_size(sender, request.unique(), &out, arg.size)?;
             }
             FuseOperation::Rename2 {
@@ -449,16 +505,16 @@ impl Session {
                 new_name,
             } => {
                 self.fs
-                    .rename(&request, name, arg.newdir, new_name, arg.flags)?;
+                    .rename(request, name, arg.newdir, new_name, arg.flags)?;
 
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::LSeek { arg } => {
-                let out = self.fs.lseek(&request, arg.fh, arg.offset, arg.whence)?;
+                let out = self.fs.lseek(request, arg.fh, arg.offset, arg.whence)?;
                 sender.send_arg(request.unique(), fuse_lseek_out { offset: out })?;
             }
             FuseOperation::CopyFileRange { arg } => {
-                let out = self.fs.copy_file_range(&request, arg)?;
+                let out = self.fs.copy_file_range(request, arg)?;
                 sender.send_arg(
                     request.unique(),
                     fuse_write_out {
@@ -469,7 +525,7 @@ impl Session {
             }
             FuseOperation::SetupMapping { arg } => {
                 if let Some(mapper) = mapper {
-                    self.fs.setup_mapping(&request, mapper, arg)?;
+                    self.fs.setup_mapping(request, mapper, arg)?;
                     sender.send_empty(request.unique())?;
                 } else {
                     return Err(lx::Error::ENOSYS.into());
@@ -477,7 +533,7 @@ impl Session {
             }
             FuseOperation::RemoveMapping { arg, mappings } => {
                 if let Some(mapper) = mapper {
-                    self.remove_mapping(&request, mapper, arg.count, mappings)?;
+                    self.remove_mapping(request, mapper, arg.count, mappings)?;
                     sender.send_empty(request.unique())?;
                 } else {
                     return Err(lx::Error::ENOSYS.into());
@@ -489,7 +545,7 @@ impl Session {
             }
             FuseOperation::StatX { arg } => {
                 let out = self.fs.get_statx(
-                    &request,
+                    request,
                     arg.fh,
                     arg.getattr_flags,
                     arg.flags,
@@ -512,7 +568,7 @@ impl Session {
     /// Dispatch the init message.
     fn dispatch_init(
         &self,
-        request: Request,
+        request: &Request,
         sender: &mut impl ReplySender,
         state: &mut SessionState,
     ) -> Result<(), OperationError> {
@@ -1426,5 +1482,94 @@ mod tests {
         assert!(io_buf.buf.capacity() >= oversized);
         io_buf.trim();
         assert!(io_buf.buf.capacity() <= MAX_RETAINED_IO_BUFFER_CAPACITY);
+    }
+
+    fn make_write_request(unique: u64, offset: u64, payload: &[u8]) -> Vec<u8> {
+        let header = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_write_in>() + payload.len()) as u32,
+            opcode: FUSE_WRITE,
+            unique,
+            nodeid: 2,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            padding: 0,
+        };
+        let write_in = fuse_write_in {
+            fh: 1,
+            offset,
+            size: payload.len() as u32,
+            write_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let mut data = Vec::new();
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(write_in.as_bytes());
+        data.extend_from_slice(payload);
+        data
+    }
+
+    #[test]
+    fn dispatch_with_buffer_reuses_allocation_across_writes() {
+        #[derive(Default)]
+        struct WriteCapturingFs {
+            writes: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        }
+
+        impl Fuse for WriteCapturingFs {
+            fn write(
+                &self,
+                _request: &Request,
+                arg: &fuse_write_in,
+                data: &[u8],
+            ) -> lx::Result<usize> {
+                self.writes.lock().push((arg.offset, data.to_vec()));
+                Ok(data.len())
+            }
+        }
+
+        let fs = WriteCapturingFs::default();
+        let writes = fs.writes.clone();
+        let session = Session::new(fs);
+        let mut io_buf = IoBuffer::new();
+        let mut sender = CapturingSender::default();
+        session.dispatch_with_buffer(
+            Request::new(FUSE_INIT_REQUEST).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+
+        // Large write grows the buffer to 16 bytes.
+        let req1 = make_write_request(2, 0, b"0123456789abcdef");
+        let parsed1 = Request::new_with_buffer(req1.as_slice(), &mut io_buf).unwrap();
+        session.dispatch_with_buffer(parsed1, &mut sender, None, &mut io_buf);
+        let ptr_after_first = io_buf.buf.as_ptr();
+        assert_eq!(io_buf.buf.len(), 16);
+
+        // Smaller write reuses the same buffer and keeps its 16-byte initialized
+        // high-water length after recycling.
+        let req2 = make_write_request(3, 16, b"xy");
+        let parsed2 = Request::new_with_buffer(req2.as_slice(), &mut io_buf).unwrap();
+        session.dispatch_with_buffer(parsed2, &mut sender, None, &mut io_buf);
+        assert_eq!(io_buf.buf.as_ptr(), ptr_after_first);
+        assert_eq!(io_buf.buf.len(), 16);
+
+        // Subsequent 16-byte write reuses the exact same allocation with no growth.
+        let req3 = make_write_request(4, 32, b"fedcba9876543210");
+        let parsed3 = Request::new_with_buffer(req3.as_slice(), &mut io_buf).unwrap();
+        session.dispatch_with_buffer(parsed3, &mut sender, None, &mut io_buf);
+        assert_eq!(io_buf.buf.as_ptr(), ptr_after_first);
+
+        assert_eq!(
+            *writes.lock(),
+            vec![
+                (0, b"0123456789abcdef".to_vec()),
+                (16, b"xy".to_vec()),
+                (32, b"fedcba9876543210".to_vec()),
+            ]
+        );
     }
 }
