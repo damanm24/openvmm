@@ -52,7 +52,7 @@ const MAX_REQUEST_QUEUES: u32 = 8;
 /// Minimum and maximum adaptive busy-poll duration in microseconds (powers of
 /// two so budget updates use bitshifts).
 const ADAPTIVE_POLL_MIN_US: u64 = 4;
-const ADAPTIVE_POLL_MAX_US: u64 = 128;
+const ADAPTIVE_POLL_MAX_US: u64 = 64;
 
 /// Number of spin-poll iterations between `StopCheck` and `Instant::now()`
 /// checks in [`next_work`].
@@ -60,7 +60,7 @@ const POLL_CHECK_INTERVAL: usize = 32;
 
 /// Tracks the adaptive busy-poll window for a single virtio-fs queue worker.
 ///
-/// The budget grows by powers of two (`4..=128` us) on ring hits (keeping
+/// The budget grows by powers of two (`4..=64` us) on ring hits (keeping
 /// kicks suppressed across bursts) and halves on poll timeouts down to zero
 /// (avoiding fixed spin burn when the queue goes idle).
 struct AdaptivePoll {
@@ -570,13 +570,13 @@ mod tests {
         let mut poll = AdaptivePoll::new();
         assert_eq!(poll.budget_us, 0);
 
-        for expected in [4, 8, 16, 32, 64, 128, 128] {
+        for expected in [4, 8, 16, 32, 64, 64] {
             poll.on_hit();
             assert_eq!(poll.budget_us, expected);
         }
         assert_eq!(poll.budget(), Duration::from_micros(ADAPTIVE_POLL_MAX_US));
 
-        for expected in [64, 32, 16, 8, 4, 0, 0] {
+        for expected in [32, 16, 8, 4, 0, 0] {
             poll.on_miss();
             assert_eq!(poll.budget_us, expected);
         }
