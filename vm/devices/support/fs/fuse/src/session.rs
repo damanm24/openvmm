@@ -3,6 +3,7 @@
 
 pub(crate) mod saved_state;
 
+use super::DirEntryBuf;
 use super::Fuse;
 use super::Mapper;
 use super::protocol::*;
@@ -172,19 +173,10 @@ impl Session {
         self.initialized.load(atomic::Ordering::Acquire)
     }
 
-    /// Dispatch a FUSE request to the file system.
+    /// Dispatch a FUSE request to the file system, using a caller-owned
+    /// reusable [`IoBuffer`] to avoid per-request heap allocations on data
+    /// reads and writes.
     pub fn dispatch(
-        &self,
-        request: Request,
-        sender: &mut impl ReplySender,
-        mapper: Option<&dyn Mapper>,
-    ) {
-        self.dispatch_with_buffer(request, sender, mapper, &mut IoBuffer::new());
-    }
-
-    /// Dispatch a FUSE request using a caller-owned reusable [`IoBuffer`] to
-    /// avoid per-request heap allocations on data reads and writes.
-    pub fn dispatch_with_buffer(
         &self,
         request: Request,
         sender: &mut impl ReplySender,
@@ -326,7 +318,7 @@ impl Session {
             FuseOperation::Read { arg } => {
                 let size = arg.size as usize;
                 let buf = io_buf.prepare(size)?;
-                let n = self.fs.read_into(request, arg, buf)?;
+                let n = self.fs.read(request, arg, buf)?;
                 assert!(n <= size);
                 Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
             }
@@ -367,8 +359,11 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let out = self.fs.get_xattr(request, name, arg.size)?;
-                    Self::send_max_size(sender, request.unique(), &out, arg.size)?;
+                    let size = arg.size as usize;
+                    let buf = io_buf.prepare(size)?;
+                    let n = self.fs.get_xattr(request, name, buf)?;
+                    assert!(n <= size);
+                    Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
                 }
             }
             FuseOperation::ListXAttr { arg } => {
@@ -382,8 +377,11 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let out = self.fs.list_xattr(request, arg.size)?;
-                    Self::send_max_size(sender, request.unique(), &out, arg.size)?;
+                    let size = arg.size as usize;
+                    let buf = io_buf.prepare(size)?;
+                    let n = self.fs.list_xattr(request, buf)?;
+                    assert!(n <= size);
+                    Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
                 }
             }
             FuseOperation::RemoveXAttr { name } => {
@@ -403,8 +401,10 @@ impl Session {
                 self.send_release_if_interrupted(request, sender, out.fh, arg.flags, out, true)?;
             }
             FuseOperation::ReadDir { arg } => {
-                let out = self.fs.read_dir(request, arg)?;
-                Self::send_max_size(sender, request.unique(), &out, arg.size)?;
+                let buf = io_buf.prepare(arg.size as usize)?;
+                let mut dir_buf = DirEntryBuf::new(buf);
+                self.fs.read_dir(request, arg, &mut dir_buf)?;
+                Self::send_max_size(sender, request.unique(), dir_buf.as_slice(), arg.size)?;
             }
             FuseOperation::ReleaseDir { arg } => {
                 self.fs.release_dir(request, arg)?;
@@ -496,8 +496,10 @@ impl Session {
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::ReadDirPlus { arg } => {
-                let out = self.fs.read_dir_plus(request, arg)?;
-                Self::send_max_size(sender, request.unique(), &out, arg.size)?;
+                let buf = io_buf.prepare(arg.size as usize)?;
+                let mut dir_buf = DirEntryBuf::new(buf);
+                self.fs.read_dir_plus(request, arg, &mut dir_buf)?;
+                Self::send_max_size(sender, request.unique(), dir_buf.as_slice(), arg.size)?;
             }
             FuseOperation::Rename2 {
                 arg,
@@ -798,23 +800,24 @@ mod tests {
         // Initialize the session first
         let mut init_sender = MockSender::default();
         session.dispatch(
-            Request::new(FUSE_INIT_REQUEST).unwrap(),
+            Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
             &mut init_sender,
             None,
+            &mut IoBuffer::new(),
         );
         assert!(session.is_initialized());
 
         // Create a LOOKUP request with a name that's too long (256 bytes, exceeds NAME_MAX of 255)
         let mut error_sender = ErrorCheckingSender::default();
         let lookup_data = make_lookup_name_too_long();
-        let request = Request::new(lookup_data.as_slice()).unwrap();
+        let request = Request::new(lookup_data.as_slice(), &mut IoBuffer::new()).unwrap();
 
         // Verify the operation is Error(ENAMETOOLONG)
         assert!(
             matches!(request.operation(), FuseOperation::Error(e) if *e == lx::Error::ENAMETOOLONG)
         );
 
-        session.dispatch(request, &mut error_sender, None);
+        session.dispatch(request, &mut error_sender, None, &mut IoBuffer::new());
 
         // Verify that an error reply was sent with ENAMETOOLONG (36)
         assert_eq!(
@@ -830,21 +833,23 @@ mod tests {
         let state = fs.state.clone();
         let session = Session::new(fs);
         assert!(!session.is_initialized());
-        let request = Request::new(FUSE_INIT_REQUEST).unwrap();
-        session.dispatch(request, &mut sender, None);
+        let request = Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap();
+        session.dispatch(request, &mut sender, None, &mut IoBuffer::new());
         assert_eq!(state.lock().called, INIT_CALLED);
         assert!(session.is_initialized());
         session.dispatch(
-            Request::new(FUSE_GETATTR_REQUEST).unwrap(),
+            Request::new(FUSE_GETATTR_REQUEST, &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
         assert_eq!(state.lock().called, INIT_CALLED | GETATTR_CALLED);
 
         session.dispatch(
-            Request::new(FUSE_LOOKUP_REQUEST).unwrap(),
+            Request::new(FUSE_LOOKUP_REQUEST, &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
         assert_eq!(
             state.lock().called,
@@ -1073,9 +1078,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         assert!(session.is_initialized());
@@ -1123,9 +1129,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         assert!(session.is_initialized());
@@ -1159,9 +1166,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         assert!(session.is_initialized());
@@ -1190,9 +1198,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         // Session should NOT be marked initialized — the kernel will resend INIT.
@@ -1218,9 +1227,10 @@ mod tests {
 
         let mut sender = ErrorCheckingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         // Session should not be initialized after an unsupported version.
@@ -1242,9 +1252,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         assert!(session.is_initialized());
@@ -1283,9 +1294,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         assert!(session.is_initialized());
@@ -1316,9 +1328,10 @@ mod tests {
 
         let mut sender = CapturingSender::default();
         session.dispatch(
-            Request::new(request_data.as_slice()).unwrap(),
+            Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
+            &mut IoBuffer::new(),
         );
 
         assert!(session.is_initialized());
@@ -1421,7 +1434,7 @@ mod tests {
         }
 
         impl Fuse for ReadIntoFs {
-            fn read_into(
+            fn read(
                 &self,
                 _request: &Request,
                 arg: &fuse_read_in,
@@ -1440,8 +1453,8 @@ mod tests {
         });
         let mut io_buf = IoBuffer::new();
         let mut sender = CapturingSender::default();
-        session.dispatch_with_buffer(
-            Request::new(FUSE_INIT_REQUEST).unwrap(),
+        session.dispatch(
+            Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
             &mut io_buf,
@@ -1449,8 +1462,8 @@ mod tests {
 
         // First read grows the buffer to 16 bytes.
         let req1 = make_read_request(2, 0, 16);
-        session.dispatch_with_buffer(
-            Request::new(req1.as_slice()).unwrap(),
+        session.dispatch(
+            Request::new(req1.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
             &mut io_buf,
@@ -1464,8 +1477,8 @@ mod tests {
         // Second read requests 16 bytes near EOF (only 3 bytes remain): must reuse
         // the same allocation and must not leak stale bytes from the first read.
         let req2 = make_read_request(3, 13, 16);
-        session.dispatch_with_buffer(
-            Request::new(req2.as_slice()).unwrap(),
+        session.dispatch(
+            Request::new(req2.as_slice(), &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
             &mut io_buf,
@@ -1535,8 +1548,8 @@ mod tests {
         let session = Session::new(fs);
         let mut io_buf = IoBuffer::new();
         let mut sender = CapturingSender::default();
-        session.dispatch_with_buffer(
-            Request::new(FUSE_INIT_REQUEST).unwrap(),
+        session.dispatch(
+            Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
             &mut sender,
             None,
             &mut io_buf,
@@ -1544,23 +1557,23 @@ mod tests {
 
         // Large write grows the buffer to 16 bytes.
         let req1 = make_write_request(2, 0, b"0123456789abcdef");
-        let parsed1 = Request::new_with_buffer(req1.as_slice(), &mut io_buf).unwrap();
-        session.dispatch_with_buffer(parsed1, &mut sender, None, &mut io_buf);
+        let parsed1 = Request::new(req1.as_slice(), &mut io_buf).unwrap();
+        session.dispatch(parsed1, &mut sender, None, &mut io_buf);
         let ptr_after_first = io_buf.buf.as_ptr();
         assert_eq!(io_buf.buf.len(), 16);
 
         // Smaller write reuses the same buffer and keeps its 16-byte initialized
         // high-water length after recycling.
         let req2 = make_write_request(3, 16, b"xy");
-        let parsed2 = Request::new_with_buffer(req2.as_slice(), &mut io_buf).unwrap();
-        session.dispatch_with_buffer(parsed2, &mut sender, None, &mut io_buf);
+        let parsed2 = Request::new(req2.as_slice(), &mut io_buf).unwrap();
+        session.dispatch(parsed2, &mut sender, None, &mut io_buf);
         assert_eq!(io_buf.buf.as_ptr(), ptr_after_first);
         assert_eq!(io_buf.buf.len(), 16);
 
         // Subsequent 16-byte write reuses the exact same allocation with no growth.
         let req3 = make_write_request(4, 32, b"fedcba9876543210");
-        let parsed3 = Request::new_with_buffer(req3.as_slice(), &mut io_buf).unwrap();
-        session.dispatch_with_buffer(parsed3, &mut sender, None, &mut io_buf);
+        let parsed3 = Request::new(req3.as_slice(), &mut io_buf).unwrap();
+        session.dispatch(parsed3, &mut sender, None, &mut io_buf);
         assert_eq!(io_buf.buf.as_ptr(), ptr_after_first);
 
         assert_eq!(

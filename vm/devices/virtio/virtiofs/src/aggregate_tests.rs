@@ -254,18 +254,21 @@ fn failed_synthetic_root_readdirplus_returns_entries_holding_references() {
 
     // The read stops at the second child, but still returns the first child,
     // whose entry holds the reference its lookup took.
-    let reply = fs
-        .read_synthetic_root_dir_with(0, 4096, true, &mut lookup)
+    let mut raw = vec![0u8; 4096];
+    let mut buf = fuse::DirEntryBuf::new(&mut raw);
+    fs.read_synthetic_root_dir_with(0, &mut buf, true, &mut lookup)
         .unwrap();
-    let entries = decode_dir_entries(&reply);
+    let entries = decode_dir_entries(buf.as_slice());
     let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
     assert_eq!(names, [".", "..", "first"]);
     let node_id = FUSE_ROOT_ID + 1;
     assert_eq!(entries[2].node_id, node_id);
 
     // The next read starts at the second child, so the guest gets the error.
+    let mut raw2 = vec![0u8; 4096];
+    let mut buf2 = fuse::DirEntryBuf::new(&mut raw2);
     assert_eq!(
-        fs.read_synthetic_root_dir_with(entries[2].offset, 4096, true, &mut lookup)
+        fs.read_synthetic_root_dir_with(entries[2].offset, &mut buf2, true, &mut lookup)
             .unwrap_err(),
         lx::Error::EIO
     );

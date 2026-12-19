@@ -343,7 +343,7 @@ fn process_virtiofs_request(
 ) -> u32 {
     // Parse the request.
     let reader = VirtioPayloadReader::new(mem, work);
-    let request = match fuse::Request::new_with_buffer(reader, io_buf) {
+    let request = match fuse::Request::new(reader, io_buf) {
         Ok(request) => request,
         Err(e) => {
             tracing::error!(
@@ -375,7 +375,7 @@ fn process_virtiofs_request(
             region: shared_memory_region.as_ref(),
             size: worker.shared_memory_size,
         });
-    worker.fs.dispatch_with_buffer(
+    worker.fs.dispatch(
         request,
         &mut sender,
         mapper.as_ref().map(|x| x as &dyn fuse::Mapper),
