@@ -67,6 +67,7 @@ macro_rules! fuse_operations {
     (@to_type name) => { lx::LxString };
     (@to_type str) => { lx::LxString };
     (@to_type [u8; $arg:ident.$field:ident]) => { Box<[u8]> };
+    (@to_type (io_buf $arg:ident.$field:ident)) => { crate::IoSliceBuf };
     (@to_type [u8]) => { Box<[u8]> };
     (@to_type $t:tt) => { $t };
 
@@ -75,9 +76,13 @@ macro_rules! fuse_operations {
     (@to_read $name:ident str) => { $name.string()? };
     (@to_read $name:ident [u8]) => { $name.read_all()? };
     (@to_read $name:ident [u8; $arg:ident.$field:ident]) => { $name.read_count($arg.$field as usize)? };
+    (@to_read $name:ident (io_buf $arg:ident.$field:ident)) => {
+        crate::IoSliceBuf::from_vec($name.read_count($arg.$field as usize)?.into_vec())
+    };
     (@to_read $name:ident $t:tt) => { $name.read_type()? };
 
     (@to_debug $debug:ident $name:ident [u8]) => { $debug.field(stringify!($name), &$name.len()) };
     (@to_debug $debug:ident $name:ident [u8; $arg:ident.$field:ident]) => { $debug.field(stringify!($name), &$name.len()) };
+    (@to_debug $debug:ident $name:ident (io_buf $arg:ident.$field:ident)) => { $debug.field(stringify!($name), &$name.len()) };
     (@to_debug $debug:ident $name:ident $t:tt) => { $debug.field(stringify!($name), $name); };
 }

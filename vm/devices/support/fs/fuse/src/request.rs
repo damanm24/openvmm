@@ -28,7 +28,7 @@ fuse_operations! {
     FUSE_LINK Link arg:fuse_link_in name:name;
     FUSE_OPEN Open arg:fuse_open_in;
     FUSE_READ Read arg:fuse_read_in;
-    FUSE_WRITE Write arg:fuse_write_in data:[u8; arg.size];
+    FUSE_WRITE Write arg:fuse_write_in data:(io_buf arg.size);
     FUSE_STATFS StatFs;
     FUSE_RELEASE Release arg:fuse_release_in;
     FUSE_FSYNC FSync arg:fuse_fsync_in;
@@ -76,10 +76,26 @@ pub struct Request {
 
 impl Request {
     /// Create a new request from the specified data.
-    pub fn new(mut reader: impl RequestReader) -> lx::Result<Self> {
+    pub fn new(reader: impl RequestReader) -> lx::Result<Self> {
+        Self::new_with_buffer(reader, &mut crate::IoBuffer::new())
+    }
+
+    /// Create a new request from the specified data, reusing `io_buf` for
+    /// `FUSE_WRITE` payload bytes instead of allocating a fresh buffer.
+    pub fn new_with_buffer(
+        mut reader: impl RequestReader,
+        io_buf: &mut crate::IoBuffer,
+    ) -> lx::Result<Self> {
         let header: fuse_in_header = reader.read_type()?;
-        let operation = Self::read_operation(&header, reader);
+        let operation = Self::read_operation(&header, reader, io_buf);
         Ok(Self { header, operation })
+    }
+
+    /// Returns any reusable I/O buffer owned by this request back to `io_buf`.
+    pub(crate) fn recycle_buffer(self, io_buf: &mut crate::IoBuffer) {
+        if let FuseOperation::Write { data, .. } = self.operation {
+            io_buf.restore(data);
+        }
     }
 
     /// Gets the FUSE opcode for this request.
@@ -130,7 +146,11 @@ impl Request {
         );
     }
 
-    fn read_operation(header: &fuse_in_header, mut reader: impl RequestReader) -> FuseOperation {
+    fn read_operation(
+        header: &fuse_in_header,
+        mut reader: impl RequestReader,
+        io_buf: &mut crate::IoBuffer,
+    ) -> FuseOperation {
         if header.len as usize > reader.remaining_len() + size_of_val(header) {
             tracelimit::error_ratelimited!(
                 opcode = header.opcode,
@@ -140,6 +160,28 @@ impl Request {
                 "Invalid message length",
             );
             return FuseOperation::Invalid;
+        }
+
+        // FUSE_WRITE reads its payload into the caller's reusable IoBuffer to
+        // avoid allocating and zero-filling a fresh heap buffer on every write.
+        if header.opcode == FUSE_WRITE {
+            let result: lx::Result<FuseOperation> = (|| {
+                let arg: fuse_write_in = reader.read_type()?;
+                let data = io_buf.read_from(&mut reader, arg.size as usize)?;
+                Ok(FuseOperation::Write { arg, data })
+            })();
+            return match result {
+                Ok(operation) => operation,
+                Err(e) => {
+                    tracelimit::error_ratelimited!(
+                        opcode = header.opcode,
+                        unique = header.unique,
+                        error = &e as &dyn std::error::Error,
+                        "Invalid message payload",
+                    );
+                    FuseOperation::Error(e)
+                }
+            };
         }
 
         // FUSE_INIT requires special handling: the kernel may send either the
