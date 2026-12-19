@@ -13,7 +13,9 @@ use ::windows::Win32::Foundation;
 use ::windows::Win32::Security;
 use ::windows::Win32::Security as W32Sec;
 use ::windows::Win32::Storage::FileSystem as W32Fs;
+use ::windows::Win32::System::IO as W32Io;
 use ::windows::Win32::System::Ioctl;
+use ::windows::Win32::System::Kernel;
 use ::windows::Win32::System::SystemServices as W32Ss;
 use ::windows::Win32::System::Threading;
 use ::windows::core::PCWSTR;
@@ -94,6 +96,78 @@ pub struct OpenOptions<'a> {
     pub ea_buffer: Option<&'a [u8]>,
 }
 
+/// Controls whether `NtCreateFile` opens the handle synchronously or for
+/// asynchronous (overlapped) I/O.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OpenIoMode {
+    #[default]
+    Synchronous,
+    Asynchronous,
+}
+
+/// If `status` is `STATUS_PENDING`, waits on `wait_handle` and returns the
+/// final completion status recorded in `iosb`.
+///
+/// # Safety
+///
+/// `wait_handle` must be the valid event handle signaled when the operation
+/// associated with `iosb` completes, and `iosb` (plus any referenced buffers)
+/// must remain valid until this function returns.
+pub unsafe fn wait_if_pending(
+    wait_handle: Foundation::HANDLE,
+    status: Foundation::NTSTATUS,
+    iosb: &W32Io::IO_STATUS_BLOCK,
+) -> Foundation::NTSTATUS {
+    if status == Foundation::STATUS_PENDING {
+        // SAFETY: Caller guarantees `wait_handle` corresponds to the pending
+        // operation referencing `iosb`.
+        let wait_status = unsafe {
+            Wdk::System::Threading::NtWaitForSingleObject(wait_handle, false, ptr::null_mut())
+        };
+        assert_eq!(
+            wait_status,
+            Foundation::STATUS_SUCCESS,
+            "failed to wait for pending NT I/O operation"
+        );
+        // SAFETY: The kernel has completed the operation and written Status.
+        unsafe { iosb.Anonymous.Status }
+    } else {
+        status
+    }
+}
+
+/// Runs `f` with a per-thread reusable synchronization event handle for
+/// concurrent asynchronous `NtReadFile` / `NtWriteFile` calls.
+pub fn with_thread_io_event<R>(
+    f: impl FnOnce(Foundation::HANDLE) -> lx::Result<R>,
+) -> lx::Result<R> {
+    thread_local! {
+        static IO_EVENT: std::cell::OnceCell<OwnedHandle> = const { std::cell::OnceCell::new() };
+    }
+
+    IO_EVENT.with(|cell| {
+        let event = if let Some(event) = cell.get() {
+            event
+        } else {
+            let mut raw_event = Foundation::HANDLE::default();
+            // SAFETY: `raw_event` is a valid out pointer for a new unnamed
+            // synchronization event. On success, `raw_event` is owned by us.
+            let handle = unsafe {
+                let _ = check_status(FileSystem::NtCreateEvent(
+                    &mut raw_event,
+                    Threading::EVENT_ALL_ACCESS.0,
+                    None,
+                    Kernel::SynchronizationEvent,
+                    false,
+                ))?;
+                OwnedHandle::from_raw_handle(raw_event.0)
+            };
+            cell.get_or_init(|| handle)
+        };
+        f(Foundation::HANDLE(event.as_raw_handle()))
+    })
+}
+
 // Open a file using NtCreateFile.
 // Returns the create result from the IO_STATUS_BLOCK along with the handle.
 // N.B. The handle will always be opened synchronously.
@@ -103,6 +177,24 @@ pub fn open_relative_file(
     desired_access: W32Fs::FILE_ACCESS_RIGHTS,
     creation_disposition: FileSystem::NTCREATEFILE_CREATE_DISPOSITION,
     options: OpenOptions<'_>,
+) -> lx::Result<(OwnedHandle, usize)> {
+    open_relative_file_with_mode(
+        root,
+        path,
+        desired_access,
+        creation_disposition,
+        options,
+        OpenIoMode::Synchronous,
+    )
+}
+
+fn open_relative_file_with_mode(
+    root: Option<&OwnedHandle>,
+    path: &Path,
+    desired_access: W32Fs::FILE_ACCESS_RIGHTS,
+    creation_disposition: FileSystem::NTCREATEFILE_CREATE_DISPOSITION,
+    options: OpenOptions<'_>,
+    io_mode: OpenIoMode,
 ) -> lx::Result<(OwnedHandle, usize)> {
     if root.is_some() {
         crate::path::validate_relative_path(path)?;
@@ -126,6 +218,13 @@ pub fn open_relative_file(
     } else {
         (None, 0)
     };
+    let (access, create_options) = match io_mode {
+        OpenIoMode::Synchronous => (
+            desired_access | W32Fs::SYNCHRONIZE,
+            options.create_options | FileSystem::FILE_SYNCHRONOUS_IO_NONALERT,
+        ),
+        OpenIoMode::Asynchronous => (desired_access, options.create_options),
+    };
     // SAFETY: `handle` and `iosb` are valid out pointers, `oa` (and the path and
     // root handle it references) outlives the call, and `ea_ptr`, if present,
     // points to `ea_len` bytes of the borrowed EA buffer. On success, `handle`
@@ -133,14 +232,14 @@ pub fn open_relative_file(
     unsafe {
         let status = FileSystem::NtCreateFile(
             &mut handle,
-            desired_access | W32Fs::SYNCHRONIZE,
+            access,
             oa.as_ptr().cast(),
             &mut iosb,
             None,
             options.file_attributes,
             W32Fs::FILE_SHARE_READ | W32Fs::FILE_SHARE_WRITE | W32Fs::FILE_SHARE_DELETE,
             creation_disposition,
-            options.create_options | FileSystem::FILE_SYNCHRONOUS_IO_NONALERT,
+            create_options,
             ea_ptr,
             ea_len,
         );
@@ -164,6 +263,29 @@ pub fn reopen_file(
             create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
             ..Default::default()
         },
+    )?;
+
+    Ok(handle)
+}
+
+// Reopen an existing non-directory file handle without
+// `FILE_SYNCHRONOUS_IO_NONALERT` so large concurrent reads/writes are not
+// serialized by the NT `FILE_OBJECT` lock.
+pub fn reopen_file_async(
+    file: &OwnedHandle,
+    desired_access: W32Fs::FILE_ACCESS_RIGHTS,
+) -> lx::Result<OwnedHandle> {
+    let (handle, _) = open_relative_file_with_mode(
+        Some(file),
+        "".as_ref(),
+        desired_access,
+        FileSystem::FILE_OPEN,
+        OpenOptions {
+            create_options: FileSystem::FILE_OPEN_REPARSE_POINT
+                | FileSystem::FILE_NON_DIRECTORY_FILE,
+            ..Default::default()
+        },
+        OpenIoMode::Asynchronous,
     )?;
 
     Ok(handle)

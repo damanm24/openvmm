@@ -2763,4 +2763,54 @@ mod tests {
         #[cfg(windows)]
         fn clear_umask() {}
     }
+
+    #[test]
+    fn mixed_small_and_large_concurrent_pread_pwrite() {
+        let test = TestEnv::new();
+        let file = std::sync::Arc::new(
+            test.volume
+                .open(
+                    "mixed_io.bin",
+                    lx::O_RDWR | lx::O_CREAT,
+                    Some(LxCreateOptions::new(0o644, 0, 0)),
+                )
+                .unwrap(),
+        );
+
+        // Exercise both small (< 32 KiB sync Fast-I/O) and large (>= 32 KiB async
+        // handle) reads and writes concurrently on the same LxFile, verifying full
+        // coherence across both paths.
+        const LARGE: usize = 64 * 1024;
+        const SMALL: usize = 4096;
+        const THREADS: usize = 4;
+
+        std::thread::scope(|s| {
+            for tid in 0..THREADS {
+                let file = std::sync::Arc::clone(&file);
+                s.spawn(move || {
+                    let base = (tid * LARGE) as lx::off_t;
+                    let large_w = vec![(0xA0 + tid) as u8; LARGE];
+                    assert_eq!(file.pwrite(&large_w, base, 0).unwrap(), LARGE);
+
+                    // Overwrite first 4 KiB via small path, read back via large path.
+                    let small_w = vec![(0x10 + tid) as u8; SMALL];
+                    assert_eq!(file.pwrite(&small_w, base, 0).unwrap(), SMALL);
+
+                    let mut large_r = vec![0u8; LARGE];
+                    assert_eq!(file.pread(&mut large_r, base).unwrap(), LARGE);
+                    assert_eq!(&large_r[..SMALL], &small_w[..]);
+                    assert_eq!(&large_r[SMALL..], &large_w[SMALL..]);
+
+                    // Read tail via small path.
+                    let mut small_r = vec![0u8; SMALL];
+                    assert_eq!(
+                        file.pread(&mut small_r, base + (LARGE - SMALL) as lx::off_t)
+                            .unwrap(),
+                        SMALL
+                    );
+                    assert_eq!(&small_r[..], &large_w[LARGE - SMALL..]);
+                });
+            }
+        });
+    }
 }

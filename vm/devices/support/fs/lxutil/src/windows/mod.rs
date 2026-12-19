@@ -19,6 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use windows::Wdk::Storage::FileSystem;
@@ -298,6 +299,7 @@ impl LxVolume {
             access: desired_access,
             kill_priv: AtomicBool::new(true),
             is_app_exec_alias: AtomicBool::new(is_app_exec_alias),
+            async_handle: OnceLock::new(),
         })
     }
 
@@ -1241,6 +1243,16 @@ impl LxVolume {
     }
 }
 
+/// I/O size threshold (in bytes) at or above which `LxFile::pread`/`pwrite`
+/// uses a lazily reopened asynchronous handle (without
+/// `FILE_SYNCHRONOUS_IO_NONALERT`) to avoid NT `FILE_OBJECT` lock serialization
+/// across concurrent workers.
+///
+/// Smaller cached I/Os (e.g. 4 KiB random I/O and small files) remain on the
+/// synchronous handle so they take Windows's `FastIoRead`/`FastIoWrite` path
+/// and never reopen an extra handle.
+const ASYNC_IO_THRESHOLD: usize = 32 * 1024;
+
 // Windows version of an LxFile.
 // See `crate::LxFile` for more comments.
 pub struct LxFile {
@@ -1250,6 +1262,7 @@ pub struct LxFile {
     access: W32Fs::FILE_ACCESS_RIGHTS,
     kill_priv: AtomicBool,
     is_app_exec_alias: AtomicBool,
+    async_handle: OnceLock<Option<OwnedHandle>>,
 }
 
 impl LxFile {
@@ -1320,6 +1333,12 @@ impl LxFile {
         Ok(())
     }
 
+    fn get_async_handle(&self) -> Option<&OwnedHandle> {
+        self.async_handle
+            .get_or_init(|| util::reopen_file_async(&self.handle, self.access).ok())
+            .as_ref()
+    }
+
     pub fn pread(&self, buffer: &mut [u8], offset: lx::off_t) -> lx::Result<usize> {
         if offset < 0 {
             return Err(lx::Error::EINVAL);
@@ -1330,13 +1349,36 @@ impl LxFile {
 
         if self.is_app_exec_alias.load(Ordering::Relaxed) {
             Ok(fs::read_app_exec_link(offset, buffer))
+        } else if buffer.len() >= ASYNC_IO_THRESHOLD
+            && let Some(async_handle) = self.get_async_handle()
+        {
+            util::with_thread_io_event(|event| {
+                // SAFETY: `async_handle` and `event` are valid handles, `iosb`
+                // and `offset` are valid, and `buffer` is writable for
+                // `buffer_len` bytes. `wait_if_pending` ensures the read
+                // completes before `iosb` or `buffer` is dropped.
+                unsafe {
+                    let status = FileSystem::NtReadFile(
+                        Foundation::HANDLE(async_handle.as_raw_handle()),
+                        Some(event),
+                        None,
+                        None,
+                        &mut iosb,
+                        buffer_ptr,
+                        buffer_len,
+                        Some(&offset),
+                        None,
+                    );
+                    let _ = util::check_status_rw(util::wait_if_pending(event, status, &iosb))?;
+                    Ok(iosb.Information)
+                }
+            })
         } else {
             // SAFETY: The handle is owned by `self` and was opened for
             // synchronous I/O, so the read completes before the call returns.
             // `iosb` and `offset` are valid, and `buffer` is writable for
             // `buffer_len` bytes.
             unsafe {
-                // TODO: Async I/O.
                 let _ = util::check_status_rw(FileSystem::NtReadFile(
                     Foundation::HANDLE(self.handle.as_raw_handle()),
                     None,
@@ -1381,27 +1423,52 @@ impl LxFile {
         let buffer_len = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
         let nt_offset: i64 = offset;
 
-        // SAFETY: The handle is owned by `self` and was opened for synchronous
-        // I/O, so the write completes before the call returns. `iosb` and
-        // `nt_offset` are valid, and `buffer` is readable for `buffer_len`
-        // bytes (the API does not write to it, despite the mutable pointer
-        // type).
-        unsafe {
-            // TODO: Async I/O.
-            let _ = util::check_status_rw(FileSystem::NtWriteFile(
-                Foundation::HANDLE(self.handle.as_raw_handle()),
-                None,
-                None,
-                None,
-                &mut iosb,
-                buffer.as_ptr().cast_mut().cast(),
-                buffer_len,
-                Some(&nt_offset),
-                None,
-            ))?;
-        }
+        if buffer.len() >= ASYNC_IO_THRESHOLD
+            && let Some(async_handle) = self.get_async_handle()
+        {
+            util::with_thread_io_event(|event| {
+                // SAFETY: `async_handle` and `event` are valid handles, `iosb`
+                // and `nt_offset` are valid, and `buffer` is readable for
+                // `buffer_len` bytes. `wait_if_pending` ensures the write
+                // completes before `iosb` or `buffer` is dropped.
+                unsafe {
+                    let status = FileSystem::NtWriteFile(
+                        Foundation::HANDLE(async_handle.as_raw_handle()),
+                        Some(event),
+                        None,
+                        None,
+                        &mut iosb,
+                        buffer.as_ptr().cast_mut().cast(),
+                        buffer_len,
+                        Some(&nt_offset),
+                        None,
+                    );
+                    let _ = util::check_status_rw(util::wait_if_pending(event, status, &iosb))?;
+                    Ok(iosb.Information)
+                }
+            })
+        } else {
+            // SAFETY: The handle is owned by `self` and was opened for synchronous
+            // I/O, so the write completes before the call returns. `iosb` and
+            // `nt_offset` are valid, and `buffer` is readable for `buffer_len`
+            // bytes (the API does not write to it, despite the mutable pointer
+            // type).
+            unsafe {
+                let _ = util::check_status_rw(FileSystem::NtWriteFile(
+                    Foundation::HANDLE(self.handle.as_raw_handle()),
+                    None,
+                    None,
+                    None,
+                    &mut iosb,
+                    buffer.as_ptr().cast_mut().cast(),
+                    buffer_len,
+                    Some(&nt_offset),
+                    None,
+                ))?;
+            }
 
-        Ok(iosb.Information)
+            Ok(iosb.Information)
+        }
     }
 
     pub fn read_dir<F>(&mut self, offset: lx::off_t, mut callback: F) -> lx::Result<()>
