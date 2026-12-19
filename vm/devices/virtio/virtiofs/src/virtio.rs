@@ -49,10 +49,10 @@ const DEFAULT_NUM_REQUEST_QUEUES: u32 = 2;
 /// costs a guest MSI-X vector plus a kernel worker thread.
 const MAX_REQUEST_QUEUES: u32 = 8;
 
-/// Minimum and maximum adaptive busy-poll duration before arming guest->host
-/// kick notifications and sleeping.
-const ADAPTIVE_POLL_MIN: Duration = Duration::from_micros(4);
-const ADAPTIVE_POLL_MAX: Duration = Duration::from_micros(50);
+/// Minimum and maximum adaptive busy-poll duration in microseconds (powers of
+/// two so budget updates use bitshifts).
+const ADAPTIVE_POLL_MIN_US: u64 = 4;
+const ADAPTIVE_POLL_MAX_US: u64 = 128;
 
 /// Number of spin-poll iterations between `StopCheck` and `Instant::now()`
 /// checks in [`next_work`].
@@ -60,32 +60,34 @@ const POLL_CHECK_INTERVAL: usize = 32;
 
 /// Tracks the adaptive busy-poll window for a single virtio-fs queue worker.
 ///
-/// The budget grows exponentially on ring hits (keeping kicks suppressed across
-/// bursts) and decays back to zero when polls time out (avoiding fixed spin
-/// burn when the queue goes idle).
+/// The budget grows by powers of two (`4..=128` us) on ring hits (keeping
+/// kicks suppressed across bursts) and halves on poll timeouts down to zero
+/// (avoiding fixed spin burn when the queue goes idle).
 struct AdaptivePoll {
-    budget: Duration,
+    budget_us: u64,
 }
 
 impl AdaptivePoll {
     fn new() -> Self {
-        Self {
-            budget: Duration::ZERO,
-        }
+        Self { budget_us: 0 }
+    }
+
+    fn budget(&self) -> Duration {
+        Duration::from_micros(self.budget_us)
     }
 
     fn on_hit(&mut self) {
-        self.budget = if self.budget.is_zero() {
-            ADAPTIVE_POLL_MIN
+        self.budget_us = if self.budget_us == 0 {
+            ADAPTIVE_POLL_MIN_US
         } else {
-            (self.budget * 2).min(ADAPTIVE_POLL_MAX)
+            (self.budget_us << 1).min(ADAPTIVE_POLL_MAX_US)
         };
     }
 
     fn on_miss(&mut self) {
-        self.budget /= 2;
-        if self.budget < ADAPTIVE_POLL_MIN {
-            self.budget = Duration::ZERO;
+        self.budget_us >>= 1;
+        if self.budget_us < ADAPTIVE_POLL_MIN_US {
+            self.budget_us = 0;
         }
     }
 }
@@ -360,8 +362,8 @@ async fn next_work(
 
     // Briefly adaptive-poll the ring without arming guest->host kicks so bursts
     // on dedicated queue workers don't bounce into epoll_wait/IOCP on every op.
-    if !poll.budget.is_zero() {
-        let deadline = Instant::now() + poll.budget;
+    if poll.budget_us != 0 {
+        let deadline = Instant::now() + poll.budget();
         loop {
             check.check()?;
             for _ in 0..POLL_CHECK_INTERVAL {
@@ -566,19 +568,18 @@ mod tests {
     #[test]
     fn adaptive_poll_grows_on_hits_and_decays_to_zero_on_misses() {
         let mut poll = AdaptivePoll::new();
-        assert_eq!(poll.budget, Duration::ZERO);
+        assert_eq!(poll.budget_us, 0);
 
-        poll.on_hit();
-        assert_eq!(poll.budget, ADAPTIVE_POLL_MIN);
-
-        for _ in 0..10 {
+        for expected in [4, 8, 16, 32, 64, 128, 128] {
             poll.on_hit();
+            assert_eq!(poll.budget_us, expected);
         }
-        assert_eq!(poll.budget, ADAPTIVE_POLL_MAX);
+        assert_eq!(poll.budget(), Duration::from_micros(ADAPTIVE_POLL_MAX_US));
 
-        for _ in 0..10 {
+        for expected in [64, 32, 16, 8, 4, 0, 0] {
             poll.on_miss();
+            assert_eq!(poll.budget_us, expected);
         }
-        assert_eq!(poll.budget, Duration::ZERO);
+        assert_eq!(poll.budget(), Duration::ZERO);
     }
 }
