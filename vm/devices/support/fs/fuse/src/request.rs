@@ -157,35 +157,6 @@ impl Request {
             return FuseOperation::Invalid;
         }
 
-        // FUSE_WRITE and FUSE_SETXATTR read their payloads into the caller's
-        // reusable IoBuffer to avoid per-request heap allocations.
-        if header.opcode == FUSE_WRITE || header.opcode == FUSE_SETXATTR {
-            let result: lx::Result<FuseOperation> = (|| {
-                if header.opcode == FUSE_WRITE {
-                    let arg: fuse_write_in = reader.read_type()?;
-                    let data = io_buf.read_from(&mut reader, arg.size as usize)?;
-                    Ok(FuseOperation::Write { arg, data })
-                } else {
-                    let arg: fuse_setxattr_in = reader.read_type()?;
-                    let name = reader.string()?;
-                    let value = io_buf.read_from(&mut reader, arg.size as usize)?;
-                    Ok(FuseOperation::SetXAttr { arg, name, value })
-                }
-            })();
-            return match result {
-                Ok(operation) => operation,
-                Err(e) => {
-                    tracelimit::error_ratelimited!(
-                        opcode = header.opcode,
-                        unique = header.unique,
-                        error = &e as &dyn std::error::Error,
-                        "Invalid message payload",
-                    );
-                    FuseOperation::Error(e)
-                }
-            };
-        }
-
         // FUSE_INIT requires special handling: the kernel may send either the
         // legacy 16-byte payload or the extended 64-byte payload (when
         // FUSE_INIT_EXT is supported). Read whatever is available and
@@ -215,7 +186,7 @@ impl Request {
             return FuseOperation::Init { arg: init };
         }
 
-        match FuseOperation::read(header.opcode, reader) {
+        match FuseOperation::read(header.opcode, reader, io_buf) {
             Ok(operation) => operation,
             Err(e) => {
                 tracelimit::error_ratelimited!(

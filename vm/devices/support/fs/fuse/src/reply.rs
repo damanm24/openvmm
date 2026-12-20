@@ -14,6 +14,13 @@ pub trait ReplySender {
     /// Send the specified buffers to the kernel.
     fn send(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()>;
 
+    /// Optional upper bound on total reply bytes (including `fuse_out_header`)
+    /// that this transport can accept. Used to bound scratch allocation against
+    /// oversized guest length fields.
+    fn max_reply_len(&self) -> Option<usize> {
+        None
+    }
+
     /// Send an empty reply.
     fn send_empty(&mut self, unique: u64) -> io::Result<()> {
         tracing::trace!(unique, "Reply");
@@ -129,6 +136,39 @@ pub trait DirEntryWriter {
     fn check_dir_entry_plus(&self, name: impl AsRef<lx::LxStr>) -> bool;
 }
 
+fn build_dir_entry(
+    name: &lx::LxStr,
+    inode_nr: u64,
+    offset: u64,
+    file_type: u32,
+) -> (fuse_dirent, usize, usize) {
+    let size = size_of::<fuse_dirent>() + name.len();
+    let aligned_size = fuse_dirent_align(size);
+    let dentry = fuse_dirent {
+        ino: inode_nr,
+        off: offset,
+        namelen: name.len().try_into().unwrap(),
+        file_type,
+    };
+    (dentry, size, aligned_size)
+}
+
+fn build_dir_entry_plus(
+    name: &lx::LxStr,
+    offset: u64,
+    entry: fuse_entry_out,
+) -> (fuse_direntplus, usize, usize) {
+    let size = size_of::<fuse_direntplus>() + name.len();
+    let aligned_size = fuse_dirent_align(size);
+    let mut dentry = fuse_direntplus::new_zeroed();
+    dentry.dirent.ino = entry.attr.ino;
+    dentry.dirent.off = offset;
+    dentry.dirent.namelen = name.len().try_into().unwrap();
+    dentry.dirent.file_type = (entry.attr.mode & lx::S_IFMT) >> 12;
+    dentry.entry_out = entry;
+    (dentry, size, aligned_size)
+}
+
 impl DirEntryWriter for Vec<u8> {
     fn dir_entry(
         &mut self,
@@ -137,26 +177,14 @@ impl DirEntryWriter for Vec<u8> {
         offset: u64,
         file_type: u32,
     ) -> bool {
-        // Determine if it fits in the remaining capacity of the vector.
         let name = name.as_ref();
-        let size = size_of::<fuse_dirent>() + name.len();
-        let aligned_size = fuse_dirent_align(size);
+        let (dentry, size, aligned_size) = build_dir_entry(name, inode_nr, offset, file_type);
         if self.capacity() - self.len() < aligned_size {
             return false;
         }
 
-        // Write the entry.
-        let dentry = fuse_dirent {
-            ino: inode_nr,
-            off: offset,
-            namelen: name.len().try_into().unwrap(),
-            file_type,
-        };
-
         self.write_all(dentry.as_bytes()).unwrap();
         self.write_all(name.as_bytes()).unwrap();
-
-        // Write padding for the next entry.
         write_padding(self, aligned_size - size);
         true
     }
@@ -167,25 +195,14 @@ impl DirEntryWriter for Vec<u8> {
         offset: u64,
         entry: fuse_entry_out,
     ) -> bool {
-        // Determine if it fits in the remaining capacity of the vector.
         let name = name.as_ref();
-        let size = size_of::<fuse_direntplus>() + name.len();
-        let aligned_size = fuse_dirent_align(size);
+        let (dentry, size, aligned_size) = build_dir_entry_plus(name, offset, entry);
         if self.capacity() - self.len() < aligned_size {
             return false;
         }
 
-        // Write the entry.
-        let mut dentry = fuse_direntplus::new_zeroed();
-        dentry.dirent.ino = entry.attr.ino;
-        dentry.dirent.off = offset;
-        dentry.dirent.namelen = name.len().try_into().unwrap();
-        dentry.dirent.file_type = (entry.attr.mode & lx::S_IFMT) >> 12;
-        dentry.entry_out = entry;
         self.write_all(dentry.as_bytes()).unwrap();
         self.write_all(name.as_bytes()).unwrap();
-
-        // Write padding for the next entry.
         write_padding(self, aligned_size - size);
         true
     }
@@ -197,17 +214,25 @@ impl DirEntryWriter for Vec<u8> {
     }
 }
 
-/// Fixed-capacity directory entry buffer backed by a caller-supplied slice
-/// (typically from [`crate::IoBuffer`]).
+/// Bounded, lazily-grown directory entry buffer backed by an [`crate::IoBuffer`].
+///
+/// The backing buffer grows only as entries are written, so unsupported
+/// operations (`ENOSYS`), early validation errors, and empty directories incur
+/// no allocation or zero-filling.
 pub struct DirEntryBuf<'a> {
-    buf: &'a mut [u8],
+    io_buf: &'a mut crate::IoBuffer,
+    max_len: usize,
     len: usize,
 }
 
 impl<'a> DirEntryBuf<'a> {
-    /// Creates an empty [`DirEntryBuf`] that writes into `buf`.
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, len: 0 }
+    /// Creates an empty [`DirEntryBuf`] capped at `max_len` bytes.
+    pub fn new(io_buf: &'a mut crate::IoBuffer, max_len: usize) -> Self {
+        Self {
+            io_buf,
+            max_len,
+            len: 0,
+        }
     }
 
     /// Returns the number of bytes written so far.
@@ -222,17 +247,23 @@ impl<'a> DirEntryBuf<'a> {
 
     /// Returns the written bytes.
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
+        &self.io_buf.as_slice()[..self.len]
     }
 
-    fn write_bytes(&mut self, data: &[u8]) {
-        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
-        self.len += data.len();
-    }
-
-    fn write_zero_padding(&mut self, count: usize) {
-        self.buf[self.len..self.len + count].fill(0);
-        self.len += count;
+    fn write_entry(&mut self, header: &[u8], name: &[u8], padding: usize) -> bool {
+        let aligned_size = header.len() + name.len() + padding;
+        if self.max_len - self.len < aligned_size {
+            return false;
+        }
+        let Ok(buf) = self.io_buf.prepare(self.len + aligned_size) else {
+            return false;
+        };
+        let dst = &mut buf[self.len..self.len + aligned_size];
+        dst[..header.len()].copy_from_slice(header);
+        dst[header.len()..header.len() + name.len()].copy_from_slice(name);
+        dst[header.len() + name.len()..].fill(0);
+        self.len += aligned_size;
+        true
     }
 }
 
@@ -245,23 +276,8 @@ impl DirEntryWriter for DirEntryBuf<'_> {
         file_type: u32,
     ) -> bool {
         let name = name.as_ref();
-        let size = size_of::<fuse_dirent>() + name.len();
-        let aligned_size = fuse_dirent_align(size);
-        if self.buf.len() - self.len < aligned_size {
-            return false;
-        }
-
-        let dentry = fuse_dirent {
-            ino: inode_nr,
-            off: offset,
-            namelen: name.len().try_into().unwrap(),
-            file_type,
-        };
-
-        self.write_bytes(dentry.as_bytes());
-        self.write_bytes(name.as_bytes());
-        self.write_zero_padding(aligned_size - size);
-        true
+        let (dentry, size, aligned_size) = build_dir_entry(name, inode_nr, offset, file_type);
+        self.write_entry(dentry.as_bytes(), name.as_bytes(), aligned_size - size)
     }
 
     fn dir_entry_plus(
@@ -271,28 +287,14 @@ impl DirEntryWriter for DirEntryBuf<'_> {
         entry: fuse_entry_out,
     ) -> bool {
         let name = name.as_ref();
-        let size = size_of::<fuse_direntplus>() + name.len();
-        let aligned_size = fuse_dirent_align(size);
-        if self.buf.len() - self.len < aligned_size {
-            return false;
-        }
-
-        let mut dentry = fuse_direntplus::new_zeroed();
-        dentry.dirent.ino = entry.attr.ino;
-        dentry.dirent.off = offset;
-        dentry.dirent.namelen = name.len().try_into().unwrap();
-        dentry.dirent.file_type = (entry.attr.mode & lx::S_IFMT) >> 12;
-        dentry.entry_out = entry;
-        self.write_bytes(dentry.as_bytes());
-        self.write_bytes(name.as_bytes());
-        self.write_zero_padding(aligned_size - size);
-        true
+        let (dentry, size, aligned_size) = build_dir_entry_plus(name, offset, entry);
+        self.write_entry(dentry.as_bytes(), name.as_bytes(), aligned_size - size)
     }
 
     fn check_dir_entry_plus(&self, name: impl AsRef<lx::LxStr>) -> bool {
         let size = size_of::<fuse_direntplus>() + name.as_ref().len();
         let aligned_size = fuse_dirent_align(size);
-        self.buf.len() - self.len >= aligned_size
+        self.max_len - self.len >= aligned_size
     }
 }
 
