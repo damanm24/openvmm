@@ -92,12 +92,10 @@ impl VirtioFsFile {
         size: u32,
         plus: bool,
     ) -> lx::Result<Vec<u8>> {
-        let mut raw = vec![0u8; size as usize];
-        let mut buf = DirEntryBuf::new(&mut raw);
+        let mut io_buf = fuse::IoBuffer::new();
+        let mut buf = DirEntryBuf::new(&mut io_buf, size as usize);
         self.read_dir(fs, offset, &mut buf, plus)?;
-        let len = buf.len();
-        raw.truncate(len);
-        Ok(raw)
+        Ok(buf.as_slice().to_vec())
     }
 
     /// Reads directory contents into `buffer`, calling `lookup` to look up each
@@ -241,8 +239,8 @@ mod tests {
 
         // The read stops at the failing child, but still returns the first
         // child, whose entry holds the reference its lookup took.
-        let mut raw = vec![0u8; 4096];
-        let mut buf = fuse::DirEntryBuf::new(&mut raw);
+        let mut io_buf = fuse::IoBuffer::new();
+        let mut buf = fuse::DirEntryBuf::new(&mut io_buf, 4096);
         dir.read_dir_with(0, &mut buf, true, &mut lookup).unwrap();
         let entries = decode_dir_entries(buf.as_slice());
         let children: Vec<_> = entries
@@ -256,8 +254,7 @@ mod tests {
         // The next read starts at the failing child, so the guest gets the
         // error.
         let next_offset = entries.last().unwrap().offset;
-        let mut raw2 = vec![0u8; 4096];
-        let mut buf2 = fuse::DirEntryBuf::new(&mut raw2);
+        let mut buf2 = fuse::DirEntryBuf::new(&mut io_buf, 4096);
         assert_eq!(
             dir.read_dir_with(next_offset, &mut buf2, true, &mut lookup)
                 .unwrap_err(),

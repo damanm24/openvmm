@@ -100,7 +100,12 @@ impl Fuse for TestFs {
         })
     }
 
-    fn read(&self, request: &Request, arg: &fuse_read_in, buf: &mut [u8]) -> lx::Result<usize> {
+    fn read(
+        &self,
+        request: &Request,
+        arg: &fuse_read_in,
+        buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         assert!(request.node_id() == 2);
         let len = Self::HELLO_CONTENTS.len() as u64;
         if arg.offset >= len {
@@ -110,8 +115,9 @@ impl Fuse for TestFs {
         let start = arg.offset as usize;
         let end = std::cmp::min(arg.offset + arg.size as u64, len) as usize;
         let data = &Self::HELLO_CONTENTS[start..end];
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
+        let slice = buf.prepare(data.len())?;
+        let n = slice.len();
+        slice.copy_from_slice(&data[..n]);
         Ok(n)
     }
 

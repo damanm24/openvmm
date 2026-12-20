@@ -394,6 +394,17 @@ struct VirtioReplySender<'a> {
 }
 
 impl fuse::ReplySender for VirtioReplySender<'_> {
+    fn max_reply_len(&self) -> Option<usize> {
+        Some(
+            self.work
+                .payload
+                .iter()
+                .filter(|p| p.writeable)
+                .map(|p| p.length as usize)
+                .fold(0usize, usize::saturating_add),
+        )
+    }
+
     fn send(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
         let mut writer = VirtioPayloadWriter::new(self.mem, self.work);
         let mut size = 0;
