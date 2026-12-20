@@ -49,6 +49,11 @@ const DEFAULT_NUM_REQUEST_QUEUES: u32 = 2;
 /// costs a guest MSI-X vector plus a kernel worker thread.
 const MAX_REQUEST_QUEUES: u32 = 8;
 
+/// Background FUSE requests budgeted per active request virtqueue (1/8 of the
+/// default 256-entry ring, keeping the remainder free for foreground ops and
+/// multi-descriptor chains).
+const BACKGROUND_REQUESTS_PER_QUEUE: u16 = 32;
+
 /// Static busy-poll duration before arming guest->host kick notifications and
 /// sleeping.
 const POLL_DURATION: Duration = Duration::from_micros(100);
@@ -136,11 +141,14 @@ impl VirtioFsDevice {
             })
             .collect();
 
+        let background_limits =
+            fuse::BackgroundLimits::new(BACKGROUND_REQUESTS_PER_QUEUE * num_request_queues as u16);
+
         Self {
             task_name: task_name.into(),
             drivers,
             config,
-            fs: Arc::new(fuse::Session::new(fs)),
+            fs: Arc::new(fuse::Session::with_background_limits(fs, background_limits)),
             workers: Vec::new(),
             shmem_size: options.shared_memory_size,
             shared_memory_region: None,
@@ -511,5 +519,64 @@ mod tests {
         assert_eq!(device.num_request_queues, 3);
         assert_eq!(device.config.num_request_queues, 3);
         assert_eq!(device.traits().max_queues, 4);
+    }
+
+    #[async_test]
+    async fn init_scales_background_limits_with_num_request_queues(driver: DefaultDriver) {
+        use fuse::ReplySender;
+        use fuse::protocol::*;
+        use zerocopy::FromBytes;
+        use zerocopy::FromZeros;
+
+        #[derive(Default)]
+        struct ReplyCapture(Vec<u8>);
+
+        impl ReplySender for ReplyCapture {
+            fn send(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+                self.0.clear();
+                for slice in bufs {
+                    self.0.extend_from_slice(slice);
+                }
+                Ok(())
+            }
+        }
+
+        let mut init_in = fuse_init_in::new_zeroed();
+        init_in.major = FUSE_KERNEL_VERSION;
+        init_in.minor = FUSE_KERNEL_MINOR_VERSION;
+        init_in.max_readahead = 131072;
+        init_in.flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES;
+        let hdr = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_init_in>()) as u32,
+            opcode: FUSE_INIT,
+            unique: 1,
+            nodeid: 0,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        let mut req_bytes = Vec::with_capacity(hdr.len as usize);
+        req_bytes.extend_from_slice(hdr.as_bytes());
+        req_bytes.extend_from_slice(init_in.as_bytes());
+
+        for (requested, expected_queues) in [
+            (Some(1), 1u16),
+            (None, DEFAULT_NUM_REQUEST_QUEUES as u16),
+            (Some(4), 4u16),
+            (Some(100), MAX_REQUEST_QUEUES as u16),
+        ] {
+            let (device, _tmp) = make_device(&driver, requested);
+            let mut reply = ReplyCapture::default();
+            let mut io_buf = fuse::IoBuffer::new();
+            let req = fuse::Request::new(req_bytes.as_slice(), &mut io_buf).unwrap();
+            device.fs.dispatch(req, &mut reply, None, &mut io_buf);
+
+            let (init_out, _) =
+                fuse_init_out::read_from_prefix(&reply.0[size_of::<fuse_out_header>()..]).unwrap();
+            let expected_bg = BACKGROUND_REQUESTS_PER_QUEUE * expected_queues;
+            assert_eq!(init_out.max_background, expected_bg);
+            assert_eq!(init_out.congestion_threshold, (expected_bg / 4) * 3);
+        }
     }
 }
