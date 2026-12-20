@@ -293,7 +293,11 @@ describes the source definitions.
   file system can be mounted in a Linux guest using `mount -t virtiofs tag /mnt/point`.
   You can specify this argument multiple times to create multiple file systems. Append
   `,num_queues=<count>` to set the number of request queues (default 2), each served
-  by its own worker thread.
+  by its own worker thread, or `,cache=<never|auto|always>` to set the guest caching
+  policy (default `never`: direct I/O with no dentry caching; `auto` enables
+  close-to-open page caching and 1-second metadata/dentry TTLs; `always` caches
+  aggressively across opens and should only be used for guest-exclusive or immutable
+  shares).
 * `--virtio-fs-bus <BUS>`: Select the bus for `--virtio-fs` and
   `--virtio-fs-shmem` devices. Accepted values are `auto`, `mmio`, `pci`,
   `pcie:PORT`, and `vpci`. Defaults to `auto`. A `pcie_port` prefix on either
