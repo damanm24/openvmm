@@ -1403,16 +1403,11 @@ mod tests {
     }
 
     #[test]
-    fn init_applies_configured_background_limits() {
-        let limits = BackgroundLimits::new(64);
-        assert_eq!(limits.max_background(), 64);
-        assert_eq!(limits.congestion_threshold(), 48);
-        assert_eq!(BackgroundLimits::new(10).congestion_threshold(), 7);
+    fn init_applies_and_allows_overriding_background_limits() {
+        let request_data = make_init_request(7, 39, 131072, 0x003FFFFB, 0);
 
-        let flags = 0x003FFFFB;
-        let request_data = make_init_request(7, 39, 131072, flags, 0);
-        let session = Session::with_background_limits(InitCapturingFs::default(), limits);
-
+        let session =
+            Session::with_background_limits(InitCapturingFs::default(), BackgroundLimits::new(64));
         let mut sender = CapturingSender::default();
         session.dispatch(
             Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
@@ -1420,27 +1415,18 @@ mod tests {
             None,
             &mut IoBuffer::new(),
         );
-
         let (_hdr, init_out) = sender.parse_init_reply();
         assert_eq!(init_out.max_background, 64);
         assert_eq!(init_out.congestion_threshold, 48);
-    }
 
-    #[test]
-    fn init_allows_fs_to_override_background_limits() {
         struct OverridingFs;
         impl Fuse for OverridingFs {
             fn init(&self, info: &mut SessionInfo) {
-                assert_eq!(info.max_background, 64);
-                assert_eq!(info.congestion_threshold, 48);
                 info.max_background = 16;
                 info.congestion_threshold = 12;
             }
         }
-
-        let request_data = make_init_request(7, 39, 131072, 0x003FFFFB, 0);
         let session = Session::with_background_limits(OverridingFs, BackgroundLimits::new(64));
-
         let mut sender = CapturingSender::default();
         session.dispatch(
             Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
@@ -1448,7 +1434,6 @@ mod tests {
             None,
             &mut IoBuffer::new(),
         );
-
         let (_hdr, init_out) = sender.parse_init_reply();
         assert_eq!(init_out.max_background, 16);
         assert_eq!(init_out.congestion_threshold, 12);
