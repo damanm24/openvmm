@@ -26,6 +26,7 @@ pub use request::check_name;
 pub use session::BackgroundLimits;
 pub use session::IoBuffer;
 pub use session::IoSliceBuf;
+pub use session::ReplyBuf;
 pub use session::Session;
 pub use session::SessionInfo;
 pub use session::saved_state::SessionInfoState;
@@ -174,7 +175,12 @@ pub trait Fuse {
     }
 
     /// Reads data from an open file into `buf`, returning the number of bytes read.
-    fn read(&self, _request: &Request, _arg: &fuse_read_in, _buf: &mut [u8]) -> lx::Result<usize> {
+    fn read(
+        &self,
+        _request: &Request,
+        _arg: &fuse_read_in,
+        _buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
 
@@ -213,7 +219,12 @@ pub trait Fuse {
     }
 
     /// Retrieve an extended attribute on an inode into `buf`, returning the number of bytes written.
-    fn get_xattr(&self, _request: &Request, _name: &LxStr, _buf: &mut [u8]) -> lx::Result<usize> {
+    fn get_xattr(
+        &self,
+        _request: &Request,
+        _name: &LxStr,
+        _buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
 
@@ -223,7 +234,7 @@ pub trait Fuse {
     }
 
     /// List all extended attributes on an inode into `buf`, returning the number of bytes written.
-    fn list_xattr(&self, _request: &Request, _buf: &mut [u8]) -> lx::Result<usize> {
+    fn list_xattr(&self, _request: &Request, _buf: &mut ReplyBuf<'_>) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
 

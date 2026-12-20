@@ -108,15 +108,25 @@ impl IoBuffer {
         Ok(&mut self.buf[..len])
     }
 
+    /// Returns the currently initialized backing bytes.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
     /// Reads `len` bytes from `reader` into the reusable buffer and returns
     /// ownership as an [`IoSliceBuf`].
     ///
-    /// If reading fails, the backing allocation remains inside `self`.
+    /// Rejects requests whose declared length exceeds the remaining unread
+    /// bytes before allocating. If reading fails, the backing allocation
+    /// remains inside `self`.
     pub(crate) fn read_from(
         &mut self,
         reader: &mut impl RequestReader,
         len: usize,
     ) -> lx::Result<IoSliceBuf> {
+        if len > reader.remaining_len() {
+            return Err(lx::Error::EINVAL);
+        }
         let slice = self.prepare(len)?;
         reader.read_exact(slice)?;
         let buf = std::mem::take(&mut self.buf);
@@ -124,7 +134,7 @@ impl IoBuffer {
     }
 
     /// Reclaims the backing allocation from an [`IoSliceBuf`] and trims it if
-    /// it exceeded [`MAX_RETAINED_IO_BUFFER_CAPACITY`].
+    /// it exceeded the retained capacity bound.
     pub(crate) fn restore(&mut self, slice_buf: IoSliceBuf) {
         if slice_buf.buf.capacity() > self.buf.capacity() {
             self.buf = slice_buf.buf;
@@ -132,7 +142,7 @@ impl IoBuffer {
         self.trim();
     }
 
-    /// Shrinks the buffer back to [`MAX_RETAINED_IO_BUFFER_CAPACITY`] if an
+    /// Shrinks the buffer back to the retained capacity limit (1 MiB) if an
     /// unusually large request grew it past that bound.
     pub fn trim(&mut self) {
         if self.buf.capacity() > MAX_RETAINED_IO_BUFFER_CAPACITY {
@@ -140,6 +150,60 @@ impl IoBuffer {
             self.buf.shrink_to_fit();
         }
     }
+}
+
+/// Bounded, lazily-prepared reply buffer backed by an [`IoBuffer`].
+///
+/// The underlying buffer is not grown or zero-filled until the filesystem calls
+/// [`prepare`](Self::prepare) or [`prepare_full`](Self::prepare_full), so
+/// unsupported operations (`ENOSYS`) and early validation errors incur no
+/// allocation.
+pub struct ReplyBuf<'a> {
+    io_buf: &'a mut IoBuffer,
+    max_len: usize,
+    prepared: usize,
+}
+
+impl<'a> ReplyBuf<'a> {
+    /// Creates a lazy reply buffer capped at `max_len` bytes.
+    pub fn new(io_buf: &'a mut IoBuffer, max_len: usize) -> Self {
+        Self {
+            io_buf,
+            max_len,
+            prepared: 0,
+        }
+    }
+
+    /// Returns the maximum number of payload bytes this buffer may hold.
+    pub fn max_len(&self) -> usize {
+        self.max_len
+    }
+
+    /// Ensures the backing buffer has `len.min(max_len)` bytes and returns a
+    /// mutable slice of that length.
+    pub fn prepare(&mut self, len: usize) -> lx::Result<&mut [u8]> {
+        let len = len.min(self.max_len);
+        let slice = self.io_buf.prepare(len)?;
+        self.prepared = len;
+        Ok(slice)
+    }
+
+    /// Prepares a mutable slice of `max_len` bytes.
+    pub fn prepare_full(&mut self) -> lx::Result<&mut [u8]> {
+        self.prepare(self.max_len)
+    }
+
+    fn finish(self, len: usize) -> &'a [u8] {
+        assert!(len <= self.prepared);
+        &self.io_buf.as_slice()[..len]
+    }
+}
+
+pub(crate) fn negotiated_max_io_size(max_write: u32) -> u32 {
+    max_write
+        .div_ceil(PAGE_SIZE)
+        .min(u16::MAX as u32)
+        .saturating_mul(PAGE_SIZE)
 }
 
 /// Background request concurrency limits advertised during `FUSE_INIT`.
@@ -185,6 +249,7 @@ pub struct Session {
     // Ordinary requests only need this bit. Lifecycle transitions update it under
     // the state write lock so a snapshot observes one complete negotiation.
     initialized: atomic::AtomicBool,
+    max_io_size: atomic::AtomicU32,
     state: RwLock<SessionState>,
 }
 
@@ -198,6 +263,7 @@ impl Session {
             fs: Box::new(fs),
             default_background_limits: None,
             initialized: atomic::AtomicBool::new(false),
+            max_io_size: atomic::AtomicU32::new(0),
             state: RwLock::default(),
         }
     }
@@ -214,8 +280,20 @@ impl Session {
             fs: Box::new(fs),
             default_background_limits: Some(limits),
             initialized: atomic::AtomicBool::new(false),
+            max_io_size: atomic::AtomicU32::new(0),
             state: RwLock::default(),
         }
+    }
+
+    /// Upper bound on reply payload bytes for a single request, clamped by the
+    /// negotiated FUSE transfer limit and any transport reply capacity.
+    fn reply_data_limit(&self, requested: u32, sender: &impl ReplySender) -> usize {
+        let negotiated = self.max_io_size.load(atomic::Ordering::Acquire) as usize;
+        let mut limit = (requested as usize).min(negotiated);
+        if let Some(reply_len) = sender.max_reply_len() {
+            limit = limit.min(reply_len.saturating_sub(size_of::<fuse_out_header>()));
+        }
+        limit
     }
 
     /// Indicates whether the session has received an init request.
@@ -275,6 +353,7 @@ impl Session {
     /// the filesystem.
     pub fn destroy(&self) {
         let mut state = self.state.write();
+        self.max_io_size.store(0, atomic::Ordering::Release);
         if self.initialized.swap(false, atomic::Ordering::AcqRel) {
             self.fs.destroy();
         }
@@ -368,11 +447,11 @@ impl Session {
                 self.send_release_if_interrupted(request, sender, out.fh, arg.flags, out, false)?;
             }
             FuseOperation::Read { arg } => {
-                let size = arg.size as usize;
-                let buf = io_buf.prepare(size)?;
-                let n = self.fs.read(request, arg, buf)?;
-                assert!(n <= size);
-                Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
+                let limit = self.reply_data_limit(arg.size, sender);
+                let mut reply_buf = ReplyBuf::new(io_buf, limit);
+                let n = self.fs.read(request, arg, &mut reply_buf)?;
+                let data = reply_buf.finish(n);
+                Self::send_max_size(sender, request.unique(), data, arg.size)?;
             }
             FuseOperation::Write { arg, data } => {
                 let out = self.fs.write(request, arg, data)?;
@@ -411,11 +490,11 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let size = arg.size as usize;
-                    let buf = io_buf.prepare(size)?;
-                    let n = self.fs.get_xattr(request, name, buf)?;
-                    assert!(n <= size);
-                    Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
+                    let limit = self.reply_data_limit(arg.size, sender);
+                    let mut reply_buf = ReplyBuf::new(io_buf, limit);
+                    let n = self.fs.get_xattr(request, name, &mut reply_buf)?;
+                    let data = reply_buf.finish(n);
+                    Self::send_max_size(sender, request.unique(), data, arg.size)?;
                 }
             }
             FuseOperation::ListXAttr { arg } => {
@@ -429,11 +508,11 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let size = arg.size as usize;
-                    let buf = io_buf.prepare(size)?;
-                    let n = self.fs.list_xattr(request, buf)?;
-                    assert!(n <= size);
-                    Self::send_max_size(sender, request.unique(), &buf[..n], arg.size)?;
+                    let limit = self.reply_data_limit(arg.size, sender);
+                    let mut reply_buf = ReplyBuf::new(io_buf, limit);
+                    let n = self.fs.list_xattr(request, &mut reply_buf)?;
+                    let data = reply_buf.finish(n);
+                    Self::send_max_size(sender, request.unique(), data, arg.size)?;
                 }
             }
             FuseOperation::RemoveXAttr { name } => {
@@ -453,8 +532,8 @@ impl Session {
                 self.send_release_if_interrupted(request, sender, out.fh, arg.flags, out, true)?;
             }
             FuseOperation::ReadDir { arg } => {
-                let buf = io_buf.prepare(arg.size as usize)?;
-                let mut dir_buf = DirEntryBuf::new(buf);
+                let limit = self.reply_data_limit(arg.size, sender);
+                let mut dir_buf = DirEntryBuf::new(io_buf, limit);
                 self.fs.read_dir(request, arg, &mut dir_buf)?;
                 Self::send_max_size(sender, request.unique(), dir_buf.as_slice(), arg.size)?;
             }
@@ -548,8 +627,8 @@ impl Session {
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::ReadDirPlus { arg } => {
-                let buf = io_buf.prepare(arg.size as usize)?;
-                let mut dir_buf = DirEntryBuf::new(buf);
+                let limit = self.reply_data_limit(arg.size, sender);
+                let mut dir_buf = DirEntryBuf::new(io_buf, limit);
                 self.fs.read_dir_plus(request, arg, &mut dir_buf)?;
                 Self::send_max_size(sender, request.unique(), dir_buf.as_slice(), arg.size)?;
             }
@@ -711,6 +790,10 @@ impl Session {
         }
 
         // Indicate other requests can be received now.
+        self.max_io_size.store(
+            negotiated_max_io_size(info.max_write),
+            atomic::Ordering::Release,
+        );
         *state = SessionState::Initialized(info.into());
         self.initialized.store(true, atomic::Ordering::Release);
         Ok(())
@@ -1533,12 +1616,13 @@ mod tests {
                 &self,
                 _request: &Request,
                 arg: &fuse_read_in,
-                buf: &mut [u8],
+                buf: &mut ReplyBuf<'_>,
             ) -> lx::Result<usize> {
                 let start = (arg.offset as usize).min(self.content.len());
                 let avail = &self.content[start..];
-                let len = avail.len().min(buf.len());
-                buf[..len].copy_from_slice(&avail[..len]);
+                let slice = buf.prepare_full()?;
+                let len = avail.len().min(slice.len());
+                slice[..len].copy_from_slice(&avail[..len]);
                 Ok(len)
             }
         }
@@ -1590,6 +1674,94 @@ mod tests {
         assert!(io_buf.buf.capacity() >= oversized);
         io_buf.trim();
         assert!(io_buf.buf.capacity() <= MAX_RETAINED_IO_BUFFER_CAPACITY);
+    }
+
+    #[test]
+    fn oversized_read_and_write_do_not_allocate_unbounded() {
+        struct UnimplementedFs;
+        impl Fuse for UnimplementedFs {}
+
+        // Oversized FUSE_READ on a backend returning ENOSYS (like SectionFs)
+        // must not allocate or zero-fill the guest-supplied size.
+        let session = Session::new(UnimplementedFs);
+        let mut io_buf = IoBuffer::new();
+        let mut sender = ErrorCheckingSender::default();
+        session.dispatch(
+            Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+        let huge_read = make_read_request(2, 0, u32::MAX);
+        session.dispatch(
+            Request::new(huge_read.as_slice(), &mut IoBuffer::new()).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+        assert_eq!(sender.last_error, Some(lx::ENOSYS));
+        assert_eq!(io_buf.buf.capacity(), 0);
+
+        // Oversized FUSE_READ on an implemented backend is clamped by the
+        // transport's reply buffer capacity.
+        struct BoundedSender {
+            max_reply: usize,
+            data: Vec<u8>,
+        }
+        impl ReplySender for BoundedSender {
+            fn send(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+                self.data.clear();
+                for slice in bufs {
+                    self.data.extend_from_slice(slice);
+                }
+                Ok(())
+            }
+            fn max_reply_len(&self) -> Option<usize> {
+                Some(self.max_reply)
+            }
+        }
+        struct FillFs;
+        impl Fuse for FillFs {
+            fn read(
+                &self,
+                _request: &Request,
+                _arg: &fuse_read_in,
+                buf: &mut ReplyBuf<'_>,
+            ) -> lx::Result<usize> {
+                let slice = buf.prepare_full()?;
+                slice.fill(0xAB);
+                Ok(slice.len())
+            }
+        }
+        let session = Session::new(FillFs);
+        let mut sender = BoundedSender {
+            max_reply: size_of::<fuse_out_header>() + 64,
+            data: Vec::new(),
+        };
+        session.dispatch(
+            Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
+            &mut CapturingSender::default(),
+            None,
+            &mut io_buf,
+        );
+        session.dispatch(
+            Request::new(huge_read.as_slice(), &mut IoBuffer::new()).unwrap(),
+            &mut sender,
+            None,
+            &mut io_buf,
+        );
+        assert_eq!(sender.data.len(), size_of::<fuse_out_header>() + 64);
+        assert!(io_buf.buf.capacity() < 4096);
+
+        // Oversized FUSE_WRITE whose declared size exceeds the actual message
+        // must fail with EINVAL without allocating.
+        let mut bad_write = make_write_request(3, 0, b"tiny");
+        let size_offset = size_of::<fuse_in_header>() + 16;
+        bad_write[size_offset..size_offset + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        let mut fresh_buf = IoBuffer::new();
+        let req = Request::new(bad_write.as_slice(), &mut fresh_buf).unwrap();
+        assert!(matches!(req.operation(), FuseOperation::Error(e) if *e == lx::Error::EINVAL));
+        assert_eq!(fresh_buf.buf.capacity(), 0);
     }
 
     fn make_write_request(unique: u64, offset: u64, payload: &[u8]) -> Vec<u8> {
