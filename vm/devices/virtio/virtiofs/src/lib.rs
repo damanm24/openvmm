@@ -368,10 +368,15 @@ impl Fuse for VirtioFs {
         inode.read_link()
     }
 
-    fn read(&self, _request: &Request, arg: &fuse_read_in, buf: &mut [u8]) -> lx::Result<usize> {
+    fn read(
+        &self,
+        _request: &Request,
+        arg: &fuse_read_in,
+        buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         let file = self.get_file(arg.fh)?;
-        let len = (arg.size as usize).min(buf.len());
-        file.read(&mut buf[..len], arg.offset)
+        let slice = buf.prepare_full()?;
+        file.read(slice, arg.offset)
     }
 
     fn write(&self, request: &Request, arg: &fuse_write_in, data: &[u8]) -> lx::Result<usize> {
@@ -499,12 +504,18 @@ impl Fuse for VirtioFs {
         file.fsync_dir(data_only)
     }
 
-    fn get_xattr(&self, request: &Request, name: &lx::LxStr, buf: &mut [u8]) -> lx::Result<usize> {
+    fn get_xattr(
+        &self,
+        request: &Request,
+        name: &lx::LxStr,
+        buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::ENODATA);
         }
         let inode = self.get_inode(request.node_id())?;
-        inode.get_xattr(name, Some(buf))
+        let slice = buf.prepare_full()?;
+        inode.get_xattr(name, Some(slice))
     }
 
     fn get_xattr_size(&self, request: &Request, name: &lx::LxStr) -> lx::Result<u32> {
@@ -532,12 +543,13 @@ impl Fuse for VirtioFs {
         inode.set_xattr(name, value, flags)
     }
 
-    fn list_xattr(&self, request: &Request, buf: &mut [u8]) -> lx::Result<usize> {
+    fn list_xattr(&self, request: &Request, buf: &mut ReplyBuf<'_>) -> lx::Result<usize> {
         if self.is_synthetic_root(request.node_id()) {
             return Ok(0);
         }
         let inode = self.get_inode(request.node_id())?;
-        inode.list_xattr(Some(buf))
+        let slice = buf.prepare_full()?;
+        inode.list_xattr(Some(slice))
     }
 
     fn list_xattr_size(&self, request: &Request) -> lx::Result<u32> {
