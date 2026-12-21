@@ -619,7 +619,7 @@ mod tests {
             fs.forget(existing.nodeid, 1);
             assert!(fs.inner.inodes.read().get(existing.nodeid).is_none());
 
-            let data = file.read_dir(&fs, 0, 96, false).unwrap();
+            let data = file.read_dir_vec(&fs, 0, 96, false).unwrap();
             let mut remaining = data.as_slice();
             let mut offset = 0;
             while !remaining.is_empty() {
@@ -650,7 +650,11 @@ mod tests {
             host.rename("allowed", "blocked.EXE", 0).unwrap();
             std::fs::create_dir(&allowed).unwrap();
             for plus in [false, true] {
-                assert!(file.read_dir(&fs, offset, 256, plus).unwrap().is_empty());
+                assert!(
+                    file.read_dir_vec(&fs, offset, 256, plus)
+                        .unwrap()
+                        .is_empty()
+                );
             }
         }
     }

@@ -16,6 +16,7 @@ mod util;
 
 #[cfg(target_os = "linux")]
 pub use conn::Connection;
+pub use reply::DirEntryBuf;
 pub use reply::DirEntryWriter;
 pub use reply::ReplySender;
 pub use request::FuseOperation;
@@ -216,8 +217,13 @@ pub trait Fuse {
         Err(lx::Error::ENOSYS)
     }
 
-    /// Retrieve an extended attribute on an inode.
-    fn get_xattr(&self, _request: &Request, _name: &LxStr, _size: u32) -> lx::Result<Vec<u8>> {
+    /// Retrieve an extended attribute on an inode into `buf`, returning the number of bytes written.
+    fn get_xattr(
+        &self,
+        _request: &Request,
+        _name: &LxStr,
+        _buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
 
@@ -226,8 +232,8 @@ pub trait Fuse {
         Err(lx::Error::ENOSYS)
     }
 
-    /// List all extended attributes on an inode.
-    fn list_xattr(&self, _request: &Request, _size: u32) -> lx::Result<Vec<u8>> {
+    /// List all extended attributes on an inode into `buf`, returning the number of bytes written.
+    fn list_xattr(&self, _request: &Request, _buf: &mut ReplyBuf<'_>) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
 
@@ -268,8 +274,13 @@ pub trait Fuse {
 
     /// Reads the contents of a directory.
     ///
-    /// Use `DirEntryWriter` to create a buffer containing directory entries.
-    fn read_dir(&self, _request: &Request, _arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
+    /// Use `DirEntryWriter` to write directory entries into `buf`.
+    fn read_dir(
+        &self,
+        _request: &Request,
+        _arg: &fuse_read_in,
+        _buf: &mut DirEntryBuf<'_>,
+    ) -> lx::Result<()> {
         Err(lx::Error::ENOSYS)
     }
 
@@ -360,7 +371,12 @@ pub trait Fuse {
     ///
     /// If you implement this, you must set `FUSE_DO_READDIRPLUS` in `init`. If you implement both
     /// read_dir_plus and read_dir, also set `FUSE_READDIRPLUS_AUTO`.
-    fn read_dir_plus(&self, _request: &Request, _arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
+    fn read_dir_plus(
+        &self,
+        _request: &Request,
+        _arg: &fuse_read_in,
+        _buf: &mut DirEntryBuf<'_>,
+    ) -> lx::Result<()> {
         Err(lx::Error::ENOSYS)
     }
 

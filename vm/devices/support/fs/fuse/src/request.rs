@@ -32,7 +32,7 @@ fuse_operations! {
     FUSE_STATFS StatFs;
     FUSE_RELEASE Release arg:fuse_release_in;
     FUSE_FSYNC FSync arg:fuse_fsync_in;
-    FUSE_SETXATTR SetXAttr arg:fuse_setxattr_in name:str value:[u8; arg.size];
+    FUSE_SETXATTR SetXAttr arg:fuse_setxattr_in name:str value:(io_buf arg.size);
     FUSE_GETXATTR GetXAttr arg:fuse_getxattr_in name:str;
     FUSE_LISTXATTR ListXAttr arg:fuse_getxattr_in;
     FUSE_REMOVEXATTR RemoveXAttr name:str;
@@ -76,7 +76,8 @@ pub struct Request {
 
 impl Request {
     /// Create a new request from the specified data, reusing `io_buf` for
-    /// `FUSE_WRITE` payloads instead of allocating a fresh buffer.
+    /// variable-sized request payloads (`FUSE_WRITE`, `FUSE_SETXATTR`) instead
+    /// of allocating a fresh buffer.
     pub fn new(mut reader: impl RequestReader, io_buf: &mut crate::IoBuffer) -> lx::Result<Self> {
         let header: fuse_in_header = reader.read_type()?;
         let operation = Self::read_operation(&header, reader, io_buf);
@@ -85,8 +86,10 @@ impl Request {
 
     /// Returns any reusable I/O buffer owned by this request back to `io_buf`.
     pub(crate) fn recycle_buffer(self, io_buf: &mut crate::IoBuffer) {
-        if let FuseOperation::Write { data, .. } = self.operation {
-            io_buf.restore(data);
+        match self.operation {
+            FuseOperation::Write { data, .. } => io_buf.restore(data),
+            FuseOperation::SetXAttr { value, .. } => io_buf.restore(value),
+            _ => {}
         }
     }
 

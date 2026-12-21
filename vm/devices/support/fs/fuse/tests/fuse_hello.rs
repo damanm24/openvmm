@@ -121,9 +121,13 @@ impl Fuse for TestFs {
         Ok(n)
     }
 
-    fn read_dir(&self, request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
+    fn read_dir(
+        &self,
+        request: &Request,
+        arg: &fuse_read_in,
+        writer: &mut DirEntryBuf<'_>,
+    ) -> lx::Result<()> {
         assert!(request.node_id() == FUSE_ROOT_ID);
-        let mut writer = Vec::with_capacity(arg.size as usize);
         let mut offset = arg.offset;
         let mut has_entry = false;
         loop {
@@ -158,7 +162,7 @@ impl Fuse for TestFs {
             return Err(lx::Error::EINVAL);
         }
 
-        Ok(writer)
+        Ok(())
     }
 }
 
