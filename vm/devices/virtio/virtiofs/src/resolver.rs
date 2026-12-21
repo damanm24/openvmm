@@ -3,14 +3,13 @@
 
 //! Defines the resource resolver for virtiofs devices.
 
+use crate::MountOptions;
 use crate::VirtioFs;
 use crate::virtio::VirtioFsDevice;
 use crate::virtio::VirtioFsDeviceOptions;
 use anyhow::Context as _;
-use lxutil::LxVolumeOptions;
 use virtio::resolve::ResolvedVirtioDevice;
 use virtio::resolve::VirtioResolveInput;
-use virtio_resources::fs::VirtioFsAggregateChild;
 use virtio_resources::fs::VirtioFsBackend;
 use virtio_resources::fs::VirtioFsHandle;
 use virtio_resources::fs::VirtioFsWindowsOptions;
@@ -29,16 +28,24 @@ struct ParsedVirtioFs {
     num_request_queues: Option<u32>,
 }
 
+struct ParsedAggregateChild {
+    name: String,
+    root_path: String,
+    mount_options: MountOptions,
+}
+
 enum ParsedVirtioFsBackend {
     HostFs {
         root_path: String,
-        mount_options: LxVolumeOptions,
+        mount_options: MountOptions,
         platform: ParsedHostFsPlatform,
     },
     #[cfg(windows)]
-    SectionFs { root_path: String },
+    SectionFs {
+        root_path: String,
+    },
     Aggregate {
-        children: Vec<VirtioFsAggregateChild>,
+        children: Vec<ParsedAggregateChild>,
     },
 }
 
@@ -73,9 +80,11 @@ impl ParsedVirtioFs {
                     parse_shared_mem(root_path, &mount_options, windows_options)?
                 } else {
                     let platform = ParsedHostFsPlatform::parse(windows_options)?;
+                    let mount_options = MountOptions::from_option_string(&mount_options)
+                        .context("invalid virtio-fs mount options")?;
                     ParsedVirtioFsBackend::HostFs {
                         root_path,
-                        mount_options: LxVolumeOptions::from_option_string(&mount_options),
+                        mount_options,
                         platform,
                     }
                 }
@@ -90,6 +99,23 @@ impl ParsedVirtioFs {
                 anyhow::bail!("section fs not supported on this platform")
             }
             VirtioFsBackend::Aggregate { children } => {
+                let children = children
+                    .into_iter()
+                    .map(|child| {
+                        let mount_options = MountOptions::from_option_string(&child.mount_options)
+                            .with_context(|| {
+                                format!(
+                                    "invalid mount options for virtio-fs aggregate child '{}'",
+                                    child.name
+                                )
+                            })?;
+                        Ok(ParsedAggregateChild {
+                            name: child.name,
+                            root_path: child.root_path,
+                            mount_options,
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 ParsedVirtioFsBackend::Aggregate { children }
             }
         };
@@ -195,10 +221,10 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
             ParsedVirtioFsBackend::Aggregate { children } => {
                 let fs = VirtioFs::new_aggregate();
                 for child in children {
-                    fs.add_child(
+                    fs.add_child_with_mount_options(
                         &child.name,
                         &child.root_path,
-                        Some(&LxVolumeOptions::from_option_string(&child.mount_options)),
+                        &child.mount_options,
                     )
                     .with_context(|| {
                         format!(
@@ -256,7 +282,7 @@ cfg_select! {
             fn open_fs(
                 &self,
                 root_path: &str,
-                mount_options: &LxVolumeOptions,
+                mount_options: &MountOptions,
             ) -> anyhow::Result<VirtioFs> {
                 let _impersonation = self
                     .user_token
@@ -264,7 +290,7 @@ cfg_select! {
                     .map(RevertToSelfGuard::impersonate)
                     .transpose()
                     .context("failed to impersonate virtio-fs user token")?;
-                Ok(VirtioFs::new(root_path, Some(mount_options))?)
+                Ok(VirtioFs::with_mount_options(root_path, mount_options)?)
             }
 
             /// Creates the device for this share. With a user token, its queues
@@ -420,9 +446,9 @@ cfg_select! {
             fn open_fs(
                 &self,
                 root_path: &str,
-                mount_options: &LxVolumeOptions,
+                mount_options: &MountOptions,
             ) -> anyhow::Result<VirtioFs> {
-                Ok(VirtioFs::new(root_path, Some(mount_options))?)
+                Ok(VirtioFs::with_mount_options(root_path, mount_options)?)
             }
 
             fn new_device(
@@ -526,7 +552,28 @@ mod tests {
             let ParsedVirtioFsBackend::HostFs { mount_options, .. } = parsed.backend else {
                 panic!("expected host filesystem backend");
             };
-            assert_eq!(mount_options.is_readonly(), readonly);
+            assert_eq!(mount_options.volume.is_readonly(), readonly);
+        }
+    }
+
+    #[test]
+    fn parse_applies_cache_policy_mount_option() {
+        for (options, expected) in [
+            ("", crate::CachePolicy::Never),
+            ("cache=never", crate::CachePolicy::Never),
+            ("ro;cache=auto;uid=1000", crate::CachePolicy::Auto),
+            ("cache=always", crate::CachePolicy::Always),
+        ] {
+            let parsed = ParsedVirtioFs::parse(host_fs("tag", "root", options))
+                .expect("parse virtio-fs resource");
+            let ParsedVirtioFsBackend::HostFs { mount_options, .. } = parsed.backend else {
+                panic!("expected host filesystem backend");
+            };
+            assert_eq!(mount_options.cache_policy, expected);
+        }
+
+        for invalid in ["cache", "cache=invalid", "cache=auto;cache=always"] {
+            assert!(ParsedVirtioFs::parse(host_fs("tag", "root", invalid)).is_err());
         }
     }
 

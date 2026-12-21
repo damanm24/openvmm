@@ -11,8 +11,7 @@
 //! the [`VirtioFs`] methods that operate on it; the core (direct-mode) file
 //! system lives in the crate root.
 
-use crate::ATTRIBUTE_TIMEOUT;
-use crate::ENTRY_TIMEOUT;
+use crate::MountOptions;
 use crate::VirtioFs;
 use crate::build_volume;
 use crate::inode::VirtioFsInode;
@@ -26,6 +25,7 @@ use parking_lot::RwLock;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use zerocopy::FromZeros;
 
 /// Reserved file handle `open_dir` returns for the synthetic aggregate root;
@@ -109,6 +109,21 @@ impl VirtioFs {
         root_path: impl AsRef<Path>,
         mount_options: Option<&LxVolumeOptions>,
     ) -> Result<(), crate::CreateError> {
+        let options = mount_options
+            .cloned()
+            .map(MountOptions::from)
+            .unwrap_or_default();
+        self.add_child_with_mount_options(name, root_path, &options)
+    }
+
+    /// Expose a host folder as a named child of the synthetic root with full
+    /// [`MountOptions`] (including per-child [`CachePolicy`](crate::CachePolicy)).
+    pub fn add_child_with_mount_options(
+        &self,
+        name: &str,
+        root_path: impl AsRef<Path>,
+        mount_options: &MountOptions,
+    ) -> Result<(), crate::CreateError> {
         let Some(aggregate) = self.inner.aggregate() else {
             return Err(lx::Error::EINVAL.into());
         };
@@ -122,7 +137,7 @@ impl VirtioFs {
             aggregate.registry.read().check_can_add()?;
         }
 
-        let (volume, readonly) = build_volume(root_path, mount_options)?;
+        let (volume, readonly) = build_volume(root_path, Some(&mount_options.volume))?;
 
         let mut registry = aggregate.registry.write();
         registry.check_can_add()?;
@@ -134,7 +149,12 @@ impl VirtioFs {
         registry.next_volume_id = volume_id.checked_add(1).ok_or(lx::Error::ENOSPC)?;
         registry.entries.push(ChildEntry {
             name: name.to_string(),
-            volume: Arc::new(VirtioFsVolume::new(volume, volume_id, readonly)),
+            volume: Arc::new(VirtioFsVolume::new(
+                volume,
+                volume_id,
+                readonly,
+                mount_options.cache_policy,
+            )),
         });
         tracing::info!(
             name,
@@ -242,13 +262,16 @@ impl VirtioFs {
     }
 
     fn insert_child_root_entry(&self, volume: Arc<VirtioFsVolume>) -> lx::Result<fuse_entry_out> {
+        let attr_timeout = volume.attr_timeout();
         let (inode, stat) = VirtioFsInode::new(volume, PathBuf::new())?;
         let attr = inode.attr_from_stat(&stat);
         let (_, node_id) = self.insert_inode(inode)?;
+        // Synthetic root entries stay uncached (`Duration::ZERO`) so dynamic
+        // `add_child` / `remove_child` updates are visible immediately.
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            Duration::ZERO,
+            attr_timeout,
             attr,
         ))
     }

@@ -7,6 +7,7 @@
 #![cfg_attr(windows, expect(unsafe_code))]
 
 mod aggregate;
+mod cache;
 mod file;
 mod inode;
 #[cfg(test)]
@@ -20,6 +21,10 @@ mod util;
 pub mod virtio;
 mod virtio_util;
 
+pub use cache::CachePolicy;
+pub use cache::MountOptions;
+pub use cache::MountOptionsError;
+pub use cache::ParseCachePolicyError;
 #[cfg(windows)]
 pub use section::SectionFs;
 
@@ -38,18 +43,9 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-// TODO: Make these configurable.
-// FUSE likes to spam getattr a lot, so having a small timeout on the attributes avoids excessive
-// calls. It also means that a lookup/stat sequence can use the attributes returned by lookup
-// rather than having to call getattr.
-const ATTRIBUTE_TIMEOUT: Duration = Duration::from_millis(1);
-
-// Entry timeout must be zero, because on rename existing entries for the child being renamed do
-// not get updated and would stop working. Having a zero timeout forces a new lookup which will
-// update the path.
-const ENTRY_TIMEOUT: Duration = Duration::from_secs(0);
+// Linux renameat2 flag that atomically swaps source and destination paths.
+const RENAME_EXCHANGE: u32 = 1 << 1;
 
 /// Shared mutable state behind a [`VirtioFs`] handle.
 struct VirtioFsInner {
@@ -136,17 +132,21 @@ impl Fuse for VirtioFs {
         // If a file handle is specified, get the attributes from the open file. This is faster on
         // Windows and works if the file was deleted. The synthetic root's directory handle has no
         // backing file, so fall through to the node-based branch for it.
-        let attr = if flags & FUSE_GETATTR_FH != 0 && !self.is_synthetic_root_handle(node_id, fh) {
-            let file = self.get_file(fh)?;
-            file.get_attr()?
-        } else if self.is_synthetic_root(node_id) {
-            self.synthetic_root_attr()
-        } else {
-            let inode = self.get_inode(node_id)?;
-            inode.get_attr()?
-        };
+        let (attr, attr_timeout) =
+            if flags & FUSE_GETATTR_FH != 0 && !self.is_synthetic_root_handle(node_id, fh) {
+                let file = self.get_file(fh)?;
+                (file.get_attr()?, file.inode().volume.attr_timeout())
+            } else if self.is_synthetic_root(node_id) {
+                (
+                    self.synthetic_root_attr(),
+                    CachePolicy::Never.attr_timeout(),
+                )
+            } else {
+                let inode = self.get_inode(node_id)?;
+                (inode.get_attr()?, inode.volume.attr_timeout())
+            };
 
-        Ok(fuse_attr_out::new(ATTRIBUTE_TIMEOUT, attr))
+        Ok(fuse_attr_out::new(attr_timeout, attr))
     }
 
     fn get_statx(
@@ -161,19 +161,22 @@ impl Fuse for VirtioFs {
         // If a file handle is specified, get the attributes from the open file. This is faster on
         // Windows and works if the file was deleted. The synthetic root's directory handle has no
         // backing file, so fall through to the node-based branch for it.
-        let statx = if getattr_flags & FUSE_GETATTR_FH != 0
+        let (statx, attr_timeout) = if getattr_flags & FUSE_GETATTR_FH != 0
             && !self.is_synthetic_root_handle(node_id, fh)
         {
             let file = self.get_file(fh)?;
-            file.get_statx()?
+            (file.get_statx()?, file.inode().volume.attr_timeout())
         } else if self.is_synthetic_root(node_id) {
-            self.synthetic_root_statx(mask)
+            (
+                self.synthetic_root_statx(mask),
+                CachePolicy::Never.attr_timeout(),
+            )
         } else {
             let inode = self.get_inode(node_id)?;
-            inode.get_statx()?
+            (inode.get_statx()?, inode.volume.attr_timeout())
         };
 
-        Ok(fuse_statx_out::new(ATTRIBUTE_TIMEOUT, flags, statx))
+        Ok(fuse_statx_out::new(attr_timeout, flags, statx))
     }
 
     fn set_attr(&self, request: &Request, arg: &fuse_setattr_in) -> lx::Result<fuse_attr_out> {
@@ -185,24 +188,27 @@ impl Fuse for VirtioFs {
 
         // If a file handle is specified, set the attributes on the open file. This is faster on
         // Windows and works if the file was deleted.
-        let attr = if arg.valid & FATTR_FH != 0 {
+        let (attr, attr_timeout) = if arg.valid & FATTR_FH != 0 {
             let file = self.get_file(arg.fh)?;
             // Block truncation and other modifications on readonly filesystems
             if arg.valid & !(FATTR_FH | FATTR_LOCKOWNER) != 0 {
                 self.check_writable(file.inode())?;
             }
             file.set_attr(arg, request.uid())?;
-            file.get_attr()?
+            (file.get_attr()?, file.inode().volume.attr_timeout())
         } else {
             let inode = self.get_inode(node_id)?;
             // Block truncation and other modifications on readonly filesystems
             if arg.valid & !(FATTR_FH | FATTR_LOCKOWNER) != 0 {
                 self.check_writable(&inode)?;
             }
-            inode.set_attr(arg, request.uid())?
+            (
+                inode.set_attr(arg, request.uid())?,
+                inode.volume.attr_timeout(),
+            )
         };
 
-        Ok(fuse_attr_out::new(ATTRIBUTE_TIMEOUT, attr))
+        Ok(fuse_attr_out::new(attr_timeout, attr))
     }
 
     fn lookup(&self, request: &Request, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
@@ -229,15 +235,7 @@ impl Fuse for VirtioFs {
     }
 
     fn open(&self, request: &Request, flags: u32) -> lx::Result<fuse_open_out> {
-        let options = util::open_flags(flags)?;
-        let inode = self.get_inode(request.node_id())?;
-        self.check_open_readonly(&inode, options)?;
-        let reservation = self.reserve_file()?;
-        let file = inode.open(options)?;
-        let fh = reservation.insert(file)?;
-
-        // TODO: Optionally allow caching.
-        Ok(fuse_open_out::new(fh, FOPEN_DIRECT_IO))
+        self.open_inode(request, flags, VirtioFsVolume::file_open_flags)
     }
 
     fn create(
@@ -264,8 +262,13 @@ impl Fuse for VirtioFs {
         let file = VirtioFsFile::new(file, new_inode);
         let fh = file_reservation.insert(file)?;
         Ok(CreateOut {
-            entry: fuse_entry_out::new(node_id, ENTRY_TIMEOUT, ATTRIBUTE_TIMEOUT, attr),
-            open: fuse_open_out::new(fh, FOPEN_DIRECT_IO),
+            entry: fuse_entry_out::new(
+                node_id,
+                inode.volume.entry_timeout(),
+                inode.volume.attr_timeout(),
+                attr,
+            ),
+            open: fuse_open_out::new(fh, inode.volume.file_open_flags()),
         })
     }
 
@@ -285,8 +288,8 @@ impl Fuse for VirtioFs {
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            inode.volume.entry_timeout(),
+            inode.volume.attr_timeout(),
             attr,
         ))
     }
@@ -309,8 +312,8 @@ impl Fuse for VirtioFs {
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            inode.volume.entry_timeout(),
+            inode.volume.attr_timeout(),
             attr,
         ))
     }
@@ -332,8 +335,8 @@ impl Fuse for VirtioFs {
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            inode.volume.entry_timeout(),
+            inode.volume.attr_timeout(),
             attr,
         ))
     }
@@ -354,8 +357,8 @@ impl Fuse for VirtioFs {
         // Use the target inode as the reply, with refreshed attributes.
         Ok(fuse_entry_out::new(
             target,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            inode.volume.entry_timeout(),
+            inode.volume.attr_timeout(),
             attr,
         ))
     }
@@ -394,8 +397,7 @@ impl Fuse for VirtioFs {
             // read_dir/read_dir_plus/release_dir recognize.
             return Ok(fuse_open_out::new(SYNTHETIC_ROOT_FH, 0));
         }
-        // There is no special handling for directories, so just call open.
-        self.open(request, flags)
+        self.open_inode(request, flags, VirtioFsVolume::dir_open_flags)
     }
 
     fn read_dir(
@@ -457,11 +459,22 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::EXDEV);
         }
         self.check_writable(&inode)?;
-        inode.rename(name, &new_inode, new_name, flags)?;
+        let (path, new_path) = inode.rename(name, &new_inode, new_name, flags)?;
+        let mut inodes = self.inner.inodes.write();
+        // When guest dentry caching is enabled, the guest keeps using cached
+        // entries for the renamed object and its descendants without a new
+        // lookup, so rebase their paths along with it.
+        if inode.volume.caches_entries() {
+            inodes.rebase_paths(
+                inode.volume_id(),
+                &path,
+                &new_path,
+                flags & RENAME_EXCHANGE != 0,
+            );
+        }
         // A rename doesn't preserve inode identity on path-keyed volumes, so
         // evict both the vacated source path and the overwritten destination
         // path from the dedup map.
-        let mut inodes = self.inner.inodes.write();
         if let Some(key) = inode.child_path_dedup_key(name) {
             inodes.evict_dedup_key(&key);
         }
@@ -609,14 +622,33 @@ impl VirtioFs {
         Ok(())
     }
 
-    /// Create a new virtio-fs for the specified root path.
+    /// Create a new virtio-fs for the specified root path with default
+    /// ([`CachePolicy::Never`]) caching.
     pub fn new(
         root_path: impl AsRef<Path>,
         mount_options: Option<&LxVolumeOptions>,
     ) -> Result<Self, CreateError> {
-        let (volume, readonly) = build_volume(root_path, mount_options)?;
+        let options = mount_options
+            .cloned()
+            .map(MountOptions::from)
+            .unwrap_or_default();
+        Self::with_mount_options(root_path, &options)
+    }
+
+    /// Create a new virtio-fs for the specified root path with full
+    /// [`MountOptions`] (including guest [`CachePolicy`]).
+    pub fn with_mount_options(
+        root_path: impl AsRef<Path>,
+        mount_options: &MountOptions,
+    ) -> Result<Self, CreateError> {
+        let (volume, readonly) = build_volume(root_path, Some(&mount_options.volume))?;
         let mut inodes = InodeMap::new(false);
-        let volume = Arc::new(VirtioFsVolume::new(volume, 0, readonly));
+        let volume = Arc::new(VirtioFsVolume::new(
+            volume,
+            0,
+            readonly,
+            mount_options.cache_policy,
+        ));
         let (root_inode, _) = VirtioFsInode::new(volume, PathBuf::new())?;
         if inodes.insert(root_inode)?.1 != FUSE_ROOT_ID {
             return Err(lx::Error::EINVAL.into());
@@ -647,13 +679,29 @@ impl VirtioFs {
         }
     }
 
+    fn open_inode(
+        &self,
+        request: &Request,
+        flags: u32,
+        open_flags: fn(&VirtioFsVolume) -> u32,
+    ) -> lx::Result<fuse_open_out> {
+        let options = util::open_flags(flags)?;
+        let inode = self.get_inode(request.node_id())?;
+        self.check_open_readonly(&inode, options)?;
+        let reservation = self.reserve_file()?;
+        let open_out_flags = open_flags(&inode.volume);
+        let file = inode.open(options)?;
+        let fh = reservation.insert(file)?;
+        Ok(fuse_open_out::new(fh, open_out_flags))
+    }
+
     fn lookup_helper(&self, inode: &VirtioFsInode, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
         let (new_inode, attr) = inode.lookup_child(name)?;
         let (_, new_inode_nr) = self.insert_inode(new_inode)?;
         Ok(fuse_entry_out::new(
             new_inode_nr,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            inode.volume.entry_timeout(),
+            inode.volume.attr_timeout(),
             attr,
         ))
     }
@@ -878,6 +926,11 @@ impl<T> HandleMap<T> {
         self.values.get(&handle)
     }
 
+    /// Iterates over the values in the map.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.values.values()
+    }
+
     /// Retrieves a value from the map.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn get_mut(&mut self, handle: u64) -> Option<&mut T> {
@@ -1040,6 +1093,17 @@ impl InodeMap {
         self.inodes_by_key.remove(key);
     }
 
+    /// Moves the paths of inodes in `volume_id` at or beneath `from` to `to`
+    /// after a rename, and, if `exchange` is set, those at or beneath `to` to
+    /// `from`.
+    pub fn rebase_paths(&self, volume_id: u32, from: &Path, to: &Path, exchange: bool) {
+        for inode in self.inodes_by_node_id.values() {
+            if inode.volume_id() == volume_id {
+                inode.rebase_path(from, to, exchange);
+            }
+        }
+    }
+
     /// Clears the map, preserving the root inode.
     pub fn clear(&mut self) {
         if self.aggregate {
@@ -1074,7 +1138,9 @@ impl InodeMap {
 
 #[cfg(test)]
 mod tests {
+    use super::CachePolicy;
     use super::HandleMap;
+    use super::MountOptions;
     use super::VirtioFs;
     use fuse::Fuse;
     use fuse::Request;
@@ -1794,5 +1860,147 @@ mod tests {
         assert_eq!(reservation.handle, u64::MAX);
         handles.release_reservation(&reservation);
         assert_eq!(handles.insert("last"), Some(u64::MAX));
+    }
+
+    #[test]
+    fn cache_policy_controls_open_flags_and_timeouts() {
+        for (policy, file_flags, dir_flags, entry_secs, attr_secs, attr_nsec) in [
+            (CachePolicy::Never, FOPEN_DIRECT_IO, 0, 0, 0, 1_000_000),
+            (CachePolicy::Auto, 0, 0, 1, 1, 0),
+            (
+                CachePolicy::Always,
+                FOPEN_KEEP_CACHE,
+                FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
+                86_400,
+                86_400,
+                0,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("dir")).unwrap();
+            std::fs::write(root.path().join("file"), b"data").unwrap();
+            let options = MountOptions {
+                cache_policy: policy,
+                ..Default::default()
+            };
+            let fs = VirtioFs::with_mount_options(root.path(), &options).unwrap();
+
+            let file_entry = fs.lookup(&request(FUSE_ROOT_ID), "file".as_ref()).unwrap();
+            assert_eq!(file_entry.entry_valid, entry_secs);
+            assert_eq!(file_entry.attr_valid, attr_secs);
+            assert_eq!(file_entry.attr_valid_nsec, attr_nsec);
+
+            let attr_out = fs.get_attr(&request(file_entry.nodeid), 0, 0).unwrap();
+            assert_eq!(attr_out.attr_valid, attr_secs);
+            assert_eq!(attr_out.attr_valid_nsec, attr_nsec);
+
+            let open_out = fs.open(&request(file_entry.nodeid), 0).unwrap();
+            assert_eq!(open_out.open_flags, file_flags);
+
+            let dir_entry = fs.lookup(&request(FUSE_ROOT_ID), "dir".as_ref()).unwrap();
+            let dir_open = fs.open_dir(&request(dir_entry.nodeid), 0).unwrap();
+            assert_eq!(dir_open.open_flags, dir_flags);
+
+            let created = fs
+                .create(
+                    &request(FUSE_ROOT_ID),
+                    "new".as_ref(),
+                    &fuse_create_in {
+                        flags: 0,
+                        mode: lx::S_IFREG | 0o644,
+                        umask: 0,
+                        padding: 0,
+                    },
+                )
+                .unwrap();
+            assert_eq!(created.entry.entry_valid, entry_secs);
+            assert_eq!(created.entry.attr_valid, attr_secs);
+            assert_eq!(created.open.open_flags, file_flags);
+        }
+    }
+
+    #[test]
+    fn aggregate_children_have_independent_cache_policies() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("file"), b"a").unwrap();
+        std::fs::write(b.path().join("file"), b"b").unwrap();
+
+        let fs = VirtioFs::new_aggregate();
+        fs.add_child_with_mount_options(
+            "uncached",
+            a.path(),
+            &MountOptions::from_option_string("cache=never").unwrap(),
+        )
+        .unwrap();
+        fs.add_child_with_mount_options(
+            "cached",
+            b.path(),
+            &MountOptions::from_option_string("cache=always").unwrap(),
+        )
+        .unwrap();
+
+        let uncached_root = fs
+            .lookup(&request(FUSE_ROOT_ID), "uncached".as_ref())
+            .unwrap();
+        let cached_root = fs
+            .lookup(&request(FUSE_ROOT_ID), "cached".as_ref())
+            .unwrap();
+        // Synthetic root entries stay uncached for dynamic add/remove visibility.
+        assert_eq!(uncached_root.entry_valid, 0);
+        assert_eq!(cached_root.entry_valid, 0);
+        assert_eq!(cached_root.attr_valid, 86_400);
+
+        let a_file = fs
+            .lookup(&request(uncached_root.nodeid), "file".as_ref())
+            .unwrap();
+        let b_file = fs
+            .lookup(&request(cached_root.nodeid), "file".as_ref())
+            .unwrap();
+        assert_eq!(a_file.entry_valid, 0);
+        assert_eq!(b_file.entry_valid, 86_400);
+        assert_eq!(
+            fs.open(&request(a_file.nodeid), 0).unwrap().open_flags,
+            FOPEN_DIRECT_IO
+        );
+        assert_eq!(
+            fs.open(&request(b_file.nodeid), 0).unwrap().open_flags,
+            FOPEN_KEEP_CACHE
+        );
+    }
+
+    #[test]
+    fn rename_moves_cached_descendant_paths() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("dir").join("sub")).unwrap();
+        std::fs::write(root.path().join("dir").join("sub").join("file"), b"data").unwrap();
+        let fs = VirtioFs::with_mount_options(
+            root.path(),
+            &MountOptions::from_option_string("cache=auto").unwrap(),
+        )
+        .unwrap();
+        let dir = fs
+            .lookup(&request(FUSE_ROOT_ID), "dir".as_ref())
+            .unwrap()
+            .nodeid;
+        let sub = fs.lookup(&request(dir), "sub".as_ref()).unwrap().nodeid;
+        let file = fs.lookup(&request(sub), "file".as_ref()).unwrap().nodeid;
+
+        fs.rename(
+            &request(FUSE_ROOT_ID),
+            "dir".as_ref(),
+            FUSE_ROOT_ID,
+            "renamed".as_ref(),
+            0,
+        )
+        .unwrap();
+
+        for node_id in [dir, sub, file] {
+            fs.get_attr(&request(node_id), 0, 0).unwrap();
+        }
+        assert_eq!(
+            fs.get_inode(file).unwrap().clone_path(),
+            Path::new("renamed").join("sub").join("file")
+        );
     }
 }

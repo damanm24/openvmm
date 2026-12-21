@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::cache::CachePolicy;
 use crate::file::VirtioFsFile;
 use crate::util;
 use fuse::protocol::*;
@@ -13,10 +14,12 @@ use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use parking_lot::RwLock;
 use std::ops::Deref;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// Multiplier used to spread a volume id across the 64-bit inode space when
 /// namespacing inode numbers (see [`namespace_ino`]). It is the 64-bit
@@ -44,16 +47,23 @@ pub(crate) struct VirtioFsVolume {
     id: u32,
     readonly: bool,
     stable_file_ids: bool,
+    cache_policy: CachePolicy,
 }
 
 impl VirtioFsVolume {
-    pub(crate) fn new(volume: LxVolume, id: u32, readonly: bool) -> Self {
+    pub(crate) fn new(
+        volume: LxVolume,
+        id: u32,
+        readonly: bool,
+        cache_policy: CachePolicy,
+    ) -> Self {
         let stable_file_ids = volume.supports_stable_file_id();
         Self {
             volume: Arc::new(volume),
             id,
             readonly,
             stable_file_ids,
+            cache_policy,
         }
     }
 
@@ -67,6 +77,26 @@ impl VirtioFsVolume {
 
     pub(crate) fn supports_stable_file_id(&self) -> bool {
         self.stable_file_ids
+    }
+
+    pub(crate) fn file_open_flags(&self) -> u32 {
+        self.cache_policy.file_open_flags()
+    }
+
+    pub(crate) fn dir_open_flags(&self) -> u32 {
+        self.cache_policy.dir_open_flags()
+    }
+
+    pub(crate) fn entry_timeout(&self) -> Duration {
+        self.cache_policy.entry_timeout(self.stable_file_ids)
+    }
+
+    pub(crate) fn attr_timeout(&self) -> Duration {
+        self.cache_policy.attr_timeout()
+    }
+
+    pub(crate) fn caches_entries(&self) -> bool {
+        self.cache_policy.caches_entries(self.stable_file_ids)
     }
 
     pub(crate) fn map_inode(&self, raw: lx::ino_t) -> lx::ino_t {
@@ -384,17 +414,32 @@ impl VirtioFsInode {
         self.volume.unlink(path, flags)
     }
 
-    /// Renames a child of this inode.
+    /// Renames a child of this inode, returning the child's old and new paths.
     pub fn rename(
         &self,
         name: &LxStr,
         new_dir: &VirtioFsInode,
         new_name: &LxStr,
         flags: u32,
-    ) -> lx::Result<()> {
+    ) -> lx::Result<(PathBuf, PathBuf)> {
         let path = self.child_path(name)?;
         let new_path = new_dir.child_path(new_name)?;
-        self.volume.rename(path, new_path, flags)
+        self.volume.rename(&path, &new_path, flags)?;
+        Ok((path, new_path))
+    }
+
+    /// Updates this inode's path after a rename moved `from` to `to`, and, if
+    /// `exchange` is set, `to` to `from`. Paths outside both are left unchanged.
+    pub(crate) fn rebase_path(&self, from: &Path, to: &Path, exchange: bool) {
+        let mut path = self.path.write();
+        let rebased = if let Ok(rest) = path.strip_prefix(from) {
+            rebase(to, rest)
+        } else if exchange && let Ok(rest) = path.strip_prefix(to) {
+            rebase(from, rest)
+        } else {
+            return;
+        };
+        *path = rebased;
     }
 
     /// Gets the attributes of the file system that the inode resides on.
@@ -486,6 +531,15 @@ impl VirtioFsInode {
     }
 }
 
+/// Appends `rest` to `base` without adding a trailing separator when `rest` is empty.
+fn rebase(base: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rest)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +553,7 @@ mod tests {
             LxVolume::new(tmp.path()).unwrap(),
             0,
             false,
+            CachePolicy::default(),
         ));
         let (inode, _) = VirtioFsInode::new(volume, PathBuf::new()).unwrap();
 
@@ -524,7 +579,12 @@ mod tests {
         std::fs::create_dir(tmp.path().join("allowed")).unwrap();
         let mut options = lxutil::LxVolumeOptions::new();
         options.sandbox(true);
-        let mut volume = VirtioFsVolume::new(options.new_volume(tmp.path()).unwrap(), 0, false);
+        let mut volume = VirtioFsVolume::new(
+            options.new_volume(tmp.path()).unwrap(),
+            0,
+            false,
+            CachePolicy::default(),
+        );
         volume.stable_file_ids = false;
         let volume = Arc::new(volume);
         let (root, _) = VirtioFsInode::new(Arc::clone(&volume), PathBuf::new()).unwrap();
@@ -574,8 +634,12 @@ mod tests {
                 .sandbox(true)
                 .sandbox_disallowed_extensions(vec!["exe"]);
             let fs = crate::VirtioFs::new(root.path(), Some(&options)).unwrap();
-            let mut volume =
-                VirtioFsVolume::new(options.new_volume(root.path()).unwrap(), 0, false);
+            let mut volume = VirtioFsVolume::new(
+                options.new_volume(root.path()).unwrap(),
+                0,
+                false,
+                CachePolicy::default(),
+            );
             // Model FAT/exFAT identity capabilities with native Windows sandbox checks.
             volume.stable_file_ids = false;
             let (root_inode, _) = VirtioFsInode::new(Arc::new(volume), PathBuf::new()).unwrap();
@@ -659,8 +723,13 @@ mod tests {
         }
     }
 
-    fn path_keyed_volume(root: &std::path::Path, id: u32) -> Arc<VirtioFsVolume> {
-        let mut volume = VirtioFsVolume::new(LxVolume::new(root).unwrap(), id, false);
+    fn path_keyed_volume(root: &Path, id: u32) -> Arc<VirtioFsVolume> {
+        let mut volume = VirtioFsVolume::new(
+            LxVolume::new(root).unwrap(),
+            id,
+            false,
+            CachePolicy::default(),
+        );
         volume.stable_file_ids = false;
         Arc::new(volume)
     }
@@ -676,6 +745,7 @@ mod tests {
                 LxVolume::new(tmp.path()).unwrap(),
                 u32::from(aggregate),
                 false,
+                CachePolicy::default(),
             ));
             let mut inodes = InodeMap::new(aggregate);
             let (root, _) = VirtioFsInode::new(Arc::clone(&volume), PathBuf::new()).unwrap();
