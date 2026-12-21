@@ -119,10 +119,6 @@ impl VirtioQueueCallbackWork {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (QueueCompletion, Vec<VirtioQueuePayload>) {
-        (self.completion, self.payload)
-    }
-
     /// Borrows the completion token, used internally to advance the available
     /// index for a peeked descriptor.
     pub(crate) fn completion(&self) -> &QueueCompletion {
@@ -417,9 +413,7 @@ impl VirtioQueue {
     /// Takes ownership of the work item, ensuring it can only be completed
     /// once.
     pub fn complete(&mut self, work: VirtioQueueCallbackWork, bytes_written: u32) {
-        let (completion, payload) = work.into_parts();
-        self.core.recycle_payload(payload);
-        self.complete_prepared(completion, bytes_written);
+        self.complete_prepared(work.into_completion(), bytes_written);
     }
 
     /// Completes a descriptor from a lightweight [`QueueCompletion`] token

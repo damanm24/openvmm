@@ -224,17 +224,7 @@ pub(crate) struct QueueCoreGetWork {
     /// [`try_peek_work`](Self::try_peek_work) rejects work that would push this
     /// past the queue size, so it stays in `0..=queue_size`.
     in_flight: u16,
-    /// Pool of recycled payload `Vec`s returned by [`VirtioQueue::complete`](crate::VirtioQueue::complete)
-    /// to avoid allocating and freeing a `Vec<VirtioQueuePayload>` on every descriptor chain.
-    #[inspect(skip)]
-    payload_pool: Vec<Vec<VirtioQueuePayload>>,
 }
-
-/// Maximum number of recycled payload `Vec`s retained per queue.
-const MAX_POOLED_PAYLOADS: usize = 64;
-
-/// Maximum element capacity retained for a single pooled payload `Vec`.
-const MAX_POOLED_PAYLOAD_CAPACITY: usize = 512;
 
 impl QueueCoreGetWork {
     pub fn avail_index(&self) -> u16 {
@@ -304,7 +294,6 @@ impl QueueCoreGetWork {
             armed: false,
             failed: false,
             in_flight,
-            payload_pool: Vec::new(),
         })
     }
 
@@ -471,28 +460,12 @@ impl QueueCoreGetWork {
             .expect("completed more than was consumed");
     }
 
-    /// Returns a completed work item's payload `Vec` to the queue's pool for reuse.
-    pub fn recycle_payload(&mut self, mut payload: Vec<VirtioQueuePayload>) {
-        if payload.capacity() > 0
-            && payload.capacity() <= MAX_POOLED_PAYLOAD_CAPACITY
-            && self.payload_pool.len() < MAX_POOLED_PAYLOADS
-        {
-            payload.clear();
-            self.payload_pool.push(payload);
-        }
-    }
-
-    fn take_payload(&mut self) -> Vec<VirtioQueuePayload> {
-        self.payload_pool.pop().unwrap_or_default()
-    }
-
     fn work_from_index(&mut self, index: u16) -> Result<VirtioQueueCallbackWork, QueueError> {
-        let mut payload = self.take_payload();
         if let QueueGetWorkInner::Split(split) = &mut self.inner {
             let descriptor_index = split.get_available_descriptor_index(index)?;
-            for entry in self.reader(descriptor_index) {
-                payload.push(entry?);
-            }
+            let payload = self
+                .reader(descriptor_index)
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(VirtioQueueCallbackWork::from_parts(
                 QueueCompletion {
                     descriptor_index,
@@ -501,12 +474,12 @@ impl QueueCoreGetWork {
                 payload,
             ))
         } else {
-            let last_primary_desc_index = {
+            let (payload, last_primary_desc_index) = {
                 let mut reader = self.reader(index);
-                for entry in &mut reader {
-                    payload.push(entry?);
-                }
-                reader.last_primary_desc_index()
+                (
+                    (&mut reader).collect::<Result<Vec<_>, _>>()?,
+                    reader.last_primary_desc_index(),
+                )
             };
             let last = self.descriptor(&self.queue_desc, last_primary_desc_index, None)?;
             let count = if last_primary_desc_index >= index {
@@ -678,7 +651,6 @@ impl DescriptorReader<'_> {
     }
 }
 
-#[derive(Debug)]
 pub struct VirtioQueuePayload {
     pub writeable: bool,
     pub address: u64,
@@ -842,54 +814,5 @@ mod tests {
             packed_in_flight(cursor(1, false), cursor(6, false), 8),
             Err(QueueError::InvalidSavedState { queue_size: 8, .. })
         ));
-    }
-
-    #[test]
-    fn payload_pool_reuses_and_bounds_buffers() {
-        use super::MAX_POOLED_PAYLOAD_CAPACITY;
-        use super::MAX_POOLED_PAYLOADS;
-        use super::QueueCoreGetWork;
-        use super::QueueParams;
-        use super::VirtioQueuePayload;
-        use crate::spec::VirtioDeviceFeatures;
-        use guestmem::GuestMemory;
-
-        let mem = GuestMemory::allocate(4096);
-        let mut core = QueueCoreGetWork::new(
-            VirtioDeviceFeatures::new(),
-            mem,
-            QueueParams {
-                size: 8,
-                enable: true,
-                desc_addr: 0,
-                avail_addr: 256,
-                used_addr: 512,
-            },
-            None,
-        )
-        .unwrap();
-
-        let mut buf = Vec::with_capacity(16);
-        buf.push(VirtioQueuePayload {
-            writeable: false,
-            address: 0x1000,
-            length: 64,
-        });
-        let orig_ptr = buf.as_ptr();
-        core.recycle_payload(buf);
-
-        let reused = core.take_payload();
-        assert!(reused.is_empty());
-        assert_eq!(reused.as_ptr(), orig_ptr);
-
-        // Oversized vectors are dropped instead of retained.
-        core.recycle_payload(Vec::with_capacity(MAX_POOLED_PAYLOAD_CAPACITY + 1));
-        assert!(core.payload_pool.is_empty());
-
-        // Pool count is capped at MAX_POOLED_PAYLOADS.
-        for _ in 0..(MAX_POOLED_PAYLOADS + 4) {
-            core.recycle_payload(Vec::with_capacity(4));
-        }
-        assert_eq!(core.payload_pool.len(), MAX_POOLED_PAYLOADS);
     }
 }
