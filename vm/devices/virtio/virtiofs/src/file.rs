@@ -3,7 +3,6 @@
 
 use crate::inode::VirtioFsInode;
 use crate::util;
-use fuse::DirEntryBuf;
 use fuse::DirEntryWriter;
 use fuse::protocol::fuse_attr;
 use fuse::protocol::fuse_entry_out;
@@ -71,43 +70,29 @@ impl VirtioFsFile {
             .pwrite(buffer, offset as lx::off_t, thread_uid)
     }
 
-    /// Read directory contents into `buffer`.
+    /// Read directory contents.
     pub fn read_dir(
-        &self,
-        fs: &super::VirtioFs,
-        offset: u64,
-        buffer: &mut DirEntryBuf<'_>,
-        plus: bool,
-    ) -> lx::Result<()> {
-        self.read_dir_with(offset, buffer, plus, |name| {
-            fs.lookup_helper(&self.inode, name)
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_dir_vec(
         &self,
         fs: &super::VirtioFs,
         offset: u64,
         size: u32,
         plus: bool,
     ) -> lx::Result<Vec<u8>> {
-        let mut io_buf = fuse::IoBuffer::new();
-        let mut buf = DirEntryBuf::new(&mut io_buf, size as usize);
-        self.read_dir(fs, offset, &mut buf, plus)?;
-        Ok(buf.as_slice().to_vec())
+        self.read_dir_with(offset, size, plus, |name| {
+            fs.lookup_helper(&self.inode, name)
+        })
     }
 
-    /// Reads directory contents into `buffer`, calling `lookup` to look up each
-    /// child of a readdirplus reply. A successful `lookup` takes the lookup
-    /// reference that the child's entry hands to the guest.
+    /// Reads directory contents, calling `lookup` to look up each child of a
+    /// readdirplus reply. A successful `lookup` takes the lookup reference
+    /// that the child's entry hands to the guest.
     fn read_dir_with(
         &self,
         offset: u64,
-        buffer: &mut DirEntryBuf<'_>,
+        size: u32,
         plus: bool,
         mut lookup: impl FnMut(&lx::LxStr) -> lx::Result<fuse_entry_out>,
-    ) -> lx::Result<()> {
+    ) -> lx::Result<Vec<u8>> {
         let mut file = self.file.write();
         let check_sandbox = !plus && self.inode.volume.is_sandbox();
         let check_children = check_sandbox && !self.inode.volume.supports_stable_file_id();
@@ -116,6 +101,7 @@ impl VirtioFsFile {
             // Child filtering uses the host enumeration's metadata snapshot.
             self.inode.check_directory_handle(&file)?;
         }
+        let mut buffer = Vec::with_capacity(size as usize);
         let mut entry_count: u32 = 0;
         // Report the directory's guest-visible inode number so `.`/`..` agree
         // with the number reported by lookup/getattr.
@@ -196,7 +182,7 @@ impl VirtioFsFile {
             return Err(lx::Error::EINVAL);
         }
 
-        Ok(())
+        Ok(buffer)
     }
 
     pub fn fsync(&self, data_only: bool) -> lx::Result<()> {
@@ -239,10 +225,8 @@ mod tests {
 
         // The read stops at the failing child, but still returns the first
         // child, whose entry holds the reference its lookup took.
-        let mut io_buf = fuse::IoBuffer::new();
-        let mut buf = fuse::DirEntryBuf::new(&mut io_buf, 4096);
-        dir.read_dir_with(0, &mut buf, true, &mut lookup).unwrap();
-        let entries = decode_dir_entries(buf.as_slice());
+        let reply = dir.read_dir_with(0, 4096, true, &mut lookup).unwrap();
+        let entries = decode_dir_entries(&reply);
         let children: Vec<_> = entries
             .iter()
             .filter(|entry| entry.name != "." && entry.name != "..")
@@ -254,9 +238,8 @@ mod tests {
         // The next read starts at the failing child, so the guest gets the
         // error.
         let next_offset = entries.last().unwrap().offset;
-        let mut buf2 = fuse::DirEntryBuf::new(&mut io_buf, 4096);
         assert_eq!(
-            dir.read_dir_with(next_offset, &mut buf2, true, &mut lookup)
+            dir.read_dir_with(next_offset, 4096, true, &mut lookup)
                 .unwrap_err(),
             lx::Error::EIO
         );

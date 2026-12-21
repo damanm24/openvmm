@@ -3,7 +3,6 @@
 
 pub(crate) mod saved_state;
 
-use super::DirEntryBuf;
 use super::Fuse;
 use super::Mapper;
 use super::protocol::*;
@@ -437,11 +436,8 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let limit = self.reply_data_limit(arg.size, sender);
-                    let mut reply_buf = ReplyBuf::new(io_buf, limit);
-                    let n = self.fs.get_xattr(request, name, &mut reply_buf)?;
-                    let data = reply_buf.finish(n);
-                    Self::send_max_size(sender, request.unique(), data, arg.size)?;
+                    let out = self.fs.get_xattr(request, name, arg.size)?;
+                    Self::send_max_size(sender, request.unique(), &out, arg.size)?;
                 }
             }
             FuseOperation::ListXAttr { arg } => {
@@ -455,11 +451,8 @@ impl Session {
                         },
                     )?;
                 } else {
-                    let limit = self.reply_data_limit(arg.size, sender);
-                    let mut reply_buf = ReplyBuf::new(io_buf, limit);
-                    let n = self.fs.list_xattr(request, &mut reply_buf)?;
-                    let data = reply_buf.finish(n);
-                    Self::send_max_size(sender, request.unique(), data, arg.size)?;
+                    let out = self.fs.list_xattr(request, arg.size)?;
+                    Self::send_max_size(sender, request.unique(), &out, arg.size)?;
                 }
             }
             FuseOperation::RemoveXAttr { name } => {
@@ -479,10 +472,8 @@ impl Session {
                 self.send_release_if_interrupted(request, sender, out.fh, arg.flags, out, true)?;
             }
             FuseOperation::ReadDir { arg } => {
-                let limit = self.reply_data_limit(arg.size, sender);
-                let mut dir_buf = DirEntryBuf::new(io_buf, limit);
-                self.fs.read_dir(request, arg, &mut dir_buf)?;
-                Self::send_max_size(sender, request.unique(), dir_buf.as_slice(), arg.size)?;
+                let out = self.fs.read_dir(request, arg)?;
+                Self::send_max_size(sender, request.unique(), &out, arg.size)?;
             }
             FuseOperation::ReleaseDir { arg } => {
                 self.fs.release_dir(request, arg)?;
@@ -574,10 +565,8 @@ impl Session {
                 sender.send_empty(request.unique())?;
             }
             FuseOperation::ReadDirPlus { arg } => {
-                let limit = self.reply_data_limit(arg.size, sender);
-                let mut dir_buf = DirEntryBuf::new(io_buf, limit);
-                self.fs.read_dir_plus(request, arg, &mut dir_buf)?;
-                Self::send_max_size(sender, request.unique(), dir_buf.as_slice(), arg.size)?;
+                let out = self.fs.read_dir_plus(request, arg)?;
+                Self::send_max_size(sender, request.unique(), &out, arg.size)?;
             }
             FuseOperation::Rename2 {
                 arg,

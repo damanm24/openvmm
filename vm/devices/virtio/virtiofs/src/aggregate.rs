@@ -17,7 +17,6 @@ use crate::VirtioFs;
 use crate::build_volume;
 use crate::inode::VirtioFsInode;
 use crate::inode::VirtioFsVolume;
-use fuse::DirEntryBuf;
 use fuse::DirEntryWriter;
 use fuse::check_name;
 use fuse::protocol::*;
@@ -257,10 +256,10 @@ impl VirtioFs {
     pub(crate) fn read_synthetic_root_dir(
         &self,
         offset: u64,
-        buffer: &mut DirEntryBuf<'_>,
+        size: u32,
         plus: bool,
-    ) -> lx::Result<()> {
-        self.read_synthetic_root_dir_with(offset, buffer, plus, |volume| {
+    ) -> lx::Result<Vec<u8>> {
+        self.read_synthetic_root_dir_with(offset, size, plus, |volume| {
             self.insert_child_root_entry(volume)
         })
     }
@@ -271,20 +270,21 @@ impl VirtioFs {
     fn read_synthetic_root_dir_with(
         &self,
         offset: u64,
-        buffer: &mut DirEntryBuf<'_>,
+        size: u32,
         plus: bool,
         mut lookup: impl FnMut(Arc<VirtioFsVolume>) -> lx::Result<fuse_entry_out>,
-    ) -> lx::Result<()> {
+    ) -> lx::Result<Vec<u8>> {
         let Some(aggregate) = self.inner.aggregate() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
+        let mut buffer = Vec::with_capacity(size as usize);
         // `offset` is the cookie of the next entry to emit (0 at start of stream).
         // Entry 0 => ".", 1 => "..", 2.. => children[index - 2].
         let mut index = offset;
         while let Some(next) = index.checked_add(1) {
             let fit = match index {
-                0 => self.write_synthetic_dot(buffer, ".", next, plus),
-                1 => self.write_synthetic_dot(buffer, "..", next, plus),
+                0 => self.write_synthetic_dot(&mut buffer, ".", next, plus),
+                1 => self.write_synthetic_dot(&mut buffer, "..", next, plus),
                 n => {
                     let child = {
                         let children = aggregate.registry.read();
@@ -296,7 +296,14 @@ impl VirtioFs {
                     let Some((name, volume)) = child else {
                         break;
                     };
-                    match self.write_child_entry(buffer, &name, volume, next, plus, &mut lookup) {
+                    match self.write_child_entry(
+                        &mut buffer,
+                        &name,
+                        volume,
+                        next,
+                        plus,
+                        &mut lookup,
+                    ) {
                         Ok(fit) => fit,
                         // As in `VirtioFsFile::read_dir`, don't discard entries
                         // holding lookup references: stop at the failing child,
@@ -311,14 +318,14 @@ impl VirtioFs {
             }
             index = next;
         }
-        Ok(())
+        Ok(buffer)
     }
 
     /// Writes a synthetic `.`/`..` entry. These never carry a real node ID, so
     /// the kernel will not issue a forget for them.
     fn write_synthetic_dot(
         &self,
-        buffer: &mut DirEntryBuf<'_>,
+        buffer: &mut Vec<u8>,
         name: &str,
         next_off: u64,
         plus: bool,
@@ -337,7 +344,7 @@ impl VirtioFs {
     /// Writes a directory entry for an aggregated child.
     fn write_child_entry(
         &self,
-        buffer: &mut DirEntryBuf<'_>,
+        buffer: &mut Vec<u8>,
         name: &str,
         volume: Arc<VirtioFsVolume>,
         next_off: u64,

@@ -398,30 +398,20 @@ impl Fuse for VirtioFs {
         self.open(request, flags)
     }
 
-    fn read_dir(
-        &self,
-        request: &Request,
-        arg: &fuse_read_in,
-        buf: &mut DirEntryBuf<'_>,
-    ) -> lx::Result<()> {
+    fn read_dir(&self, request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
         if self.is_synthetic_root_handle(request.node_id(), arg.fh) {
-            return self.read_synthetic_root_dir(arg.offset, buf, false);
+            return self.read_synthetic_root_dir(arg.offset, arg.size, false);
         }
         let file = self.get_file(arg.fh)?;
-        file.read_dir(self, arg.offset, buf, false)
+        file.read_dir(self, arg.offset, arg.size, false)
     }
 
-    fn read_dir_plus(
-        &self,
-        request: &Request,
-        arg: &fuse_read_in,
-        buf: &mut DirEntryBuf<'_>,
-    ) -> lx::Result<()> {
+    fn read_dir_plus(&self, request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
         if self.is_synthetic_root_handle(request.node_id(), arg.fh) {
-            return self.read_synthetic_root_dir(arg.offset, buf, true);
+            return self.read_synthetic_root_dir(arg.offset, arg.size, true);
         }
         let file = self.get_file(arg.fh)?;
-        file.read_dir(self, arg.offset, buf, true)
+        file.read_dir(self, arg.offset, arg.size, true)
     }
 
     fn release_dir(&self, request: &Request, arg: &fuse_release_in) -> lx::Result<()> {
@@ -491,18 +481,15 @@ impl Fuse for VirtioFs {
         file.fsync_dir(data_only)
     }
 
-    fn get_xattr(
-        &self,
-        request: &Request,
-        name: &lx::LxStr,
-        buf: &mut ReplyBuf<'_>,
-    ) -> lx::Result<usize> {
+    fn get_xattr(&self, request: &Request, name: &lx::LxStr, size: u32) -> lx::Result<Vec<u8>> {
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::ENODATA);
         }
         let inode = self.get_inode(request.node_id())?;
-        let slice = buf.prepare_full()?;
-        inode.get_xattr(name, Some(slice))
+        let mut value = vec![0u8; size as usize];
+        let size = inode.get_xattr(name, Some(&mut value))?;
+        value.truncate(size);
+        Ok(value)
     }
 
     fn get_xattr_size(&self, request: &Request, name: &lx::LxStr) -> lx::Result<u32> {
@@ -530,13 +517,15 @@ impl Fuse for VirtioFs {
         inode.set_xattr(name, value, flags)
     }
 
-    fn list_xattr(&self, request: &Request, buf: &mut ReplyBuf<'_>) -> lx::Result<usize> {
+    fn list_xattr(&self, request: &Request, size: u32) -> lx::Result<Vec<u8>> {
         if self.is_synthetic_root(request.node_id()) {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let inode = self.get_inode(request.node_id())?;
-        let slice = buf.prepare_full()?;
-        inode.list_xattr(Some(slice))
+        let mut list = vec![0u8; size as usize];
+        let size = inode.list_xattr(Some(&mut list))?;
+        list.truncate(size);
+        Ok(list)
     }
 
     fn list_xattr_size(&self, request: &Request) -> lx::Result<u32> {
@@ -1110,7 +1099,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         let mut offsets = HashSet::new();
         loop {
-            let data = file.read_dir_vec(fs, offset, size, plus).unwrap();
+            let data = file.read_dir(fs, offset, size, plus).unwrap();
             assert!(data.len() <= size as usize);
             if data.is_empty() {
                 return entries;
@@ -1193,7 +1182,7 @@ mod tests {
                         initial_inodes
                     );
                     assert_eq!(
-                        file.read_dir_vec(&fs, 0, 0, plus).unwrap_err(),
+                        file.read_dir(&fs, 0, 0, plus).unwrap_err(),
                         lx::Error::EINVAL
                     );
                 }
@@ -1230,7 +1219,7 @@ mod tests {
         let entry = fs.lookup_helper(&inode, "file".as_ref()).unwrap();
         let file = inode.open(lx::O_RDONLY | lx::O_DIRECTORY).unwrap();
         for _ in 0..2 {
-            assert!(!file.read_dir_vec(&fs, 0, 4096, false).unwrap().is_empty());
+            assert!(!file.read_dir(&fs, 0, 4096, false).unwrap().is_empty());
         }
         fs.forget(entry.nodeid, 1);
         assert!(fs.inner.inodes.read().get(entry.nodeid).is_none());
@@ -1244,7 +1233,7 @@ mod tests {
         let inode = fs.get_inode(FUSE_ROOT_ID).unwrap();
         let entry = fs.lookup_helper(&inode, "file".as_ref()).unwrap();
         let file = inode.open(lx::O_RDONLY | lx::O_DIRECTORY).unwrap();
-        let data = file.read_dir_vec(&fs, 0, 4096, true).unwrap();
+        let data = file.read_dir(&fs, 0, 4096, true).unwrap();
         let mut remaining = data.as_slice();
         let mut found = false;
         while !remaining.is_empty() {
@@ -1351,7 +1340,7 @@ mod tests {
             }
 
             // Return the dots and one child, leaving the other children cached.
-            let data = file.read_dir_vec(&fs, 0, 96, false).unwrap();
+            let data = file.read_dir(&fs, 0, 96, false).unwrap();
             let mut remaining = data.as_slice();
             let mut offset = 0;
             let mut first_child = None;
@@ -1426,7 +1415,7 @@ mod tests {
                 let mut expected_names =
                     BTreeMap::from([".", "..", "a", "b", "c"].map(|name| (name.to_owned(), ())));
                 if continuation {
-                    let data = file.read_dir_vec(&fs, 0, 96, false).unwrap();
+                    let data = file.read_dir(&fs, 0, 96, false).unwrap();
                     let mut remaining = data.as_slice();
                     while !remaining.is_empty() {
                         let (entry, rest) = fuse_dirent::read_from_prefix(remaining).unwrap();
@@ -1447,7 +1436,7 @@ mod tests {
                 // Both FUSE getters report the cached guest inode, hiding the mismatch.
                 assert_eq!(inode.get_attr().unwrap().ino, file.get_attr().unwrap().ino);
                 assert_eq!(
-                    file.read_dir_vec(&fs, offset, 4096, false).unwrap_err(),
+                    file.read_dir(&fs, offset, 4096, false).unwrap_err(),
                     lx::Error::EACCES,
                     "aggregate={aggregate}, continuation={continuation}"
                 );
@@ -1484,12 +1473,12 @@ mod tests {
         let file = Arc::clone(&inode)
             .open(lx::O_RDONLY | lx::O_DIRECTORY)
             .unwrap();
-        assert!(!file.read_dir_vec(&fs, 0, 4096, false).unwrap().is_empty());
+        assert!(!file.read_dir(&fs, 0, 4096, false).unwrap().is_empty());
 
         // An open handle must not bypass policy after its inode path is refreshed.
         inode.lookup(std::path::PathBuf::from("blocked.EXE").join("child"));
         assert_eq!(
-            file.read_dir_vec(&fs, 0, 4096, false).unwrap_err(),
+            file.read_dir(&fs, 0, 4096, false).unwrap_err(),
             lx::Error::EACCES
         );
     }
