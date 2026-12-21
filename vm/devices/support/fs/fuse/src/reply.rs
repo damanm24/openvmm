@@ -214,6 +214,90 @@ impl DirEntryWriter for Vec<u8> {
     }
 }
 
+/// Bounded, lazily-grown directory entry buffer backed by an [`crate::IoBuffer`].
+///
+/// The backing buffer grows only as entries are written, so unsupported
+/// operations (`ENOSYS`), early validation errors, and empty directories incur
+/// no allocation or zero-filling.
+pub struct DirEntryBuf<'a> {
+    io_buf: &'a mut crate::IoBuffer,
+    max_len: usize,
+    len: usize,
+}
+
+impl<'a> DirEntryBuf<'a> {
+    /// Creates an empty [`DirEntryBuf`] capped at `max_len` bytes.
+    pub fn new(io_buf: &'a mut crate::IoBuffer, max_len: usize) -> Self {
+        Self {
+            io_buf,
+            max_len,
+            len: 0,
+        }
+    }
+
+    /// Returns the number of bytes written so far.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no entries have been written yet.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the written bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.io_buf.as_slice()[..self.len]
+    }
+
+    fn write_entry(&mut self, header: &[u8], name: &[u8], padding: usize) -> bool {
+        let aligned_size = header.len() + name.len() + padding;
+        if self.max_len - self.len < aligned_size {
+            return false;
+        }
+        let Ok(buf) = self.io_buf.prepare(self.len + aligned_size) else {
+            return false;
+        };
+        let dst = &mut buf[self.len..self.len + aligned_size];
+        dst[..header.len()].copy_from_slice(header);
+        dst[header.len()..header.len() + name.len()].copy_from_slice(name);
+        dst[header.len() + name.len()..].fill(0);
+        self.len += aligned_size;
+        true
+    }
+}
+
+impl DirEntryWriter for DirEntryBuf<'_> {
+    fn dir_entry(
+        &mut self,
+        name: impl AsRef<lx::LxStr>,
+        inode_nr: u64,
+        offset: u64,
+        file_type: u32,
+    ) -> bool {
+        let name = name.as_ref();
+        let (dentry, size, aligned_size) = build_dir_entry(name, inode_nr, offset, file_type);
+        self.write_entry(dentry.as_bytes(), name.as_bytes(), aligned_size - size)
+    }
+
+    fn dir_entry_plus(
+        &mut self,
+        name: impl AsRef<lx::LxStr>,
+        offset: u64,
+        entry: fuse_entry_out,
+    ) -> bool {
+        let name = name.as_ref();
+        let (dentry, size, aligned_size) = build_dir_entry_plus(name, offset, entry);
+        self.write_entry(dentry.as_bytes(), name.as_bytes(), aligned_size - size)
+    }
+
+    fn check_dir_entry_plus(&self, name: impl AsRef<lx::LxStr>) -> bool {
+        let size = size_of::<fuse_direntplus>() + name.as_ref().len();
+        let aligned_size = fuse_dirent_align(size);
+        self.max_len - self.len >= aligned_size
+    }
+}
+
 /// Write up to 8 zero bytes as padding.
 fn write_padding(writer: &mut impl Write, count: usize) {
     const PADDING: [u8; 8] = [0; 8];
